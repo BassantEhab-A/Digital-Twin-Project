@@ -33,6 +33,12 @@ class QuadViewer(QWidget):
     """
 
     crosshair_changed = Signal(int, int, int)
+    # A gesture made in the 3D pane, relayed unchanged: the pane reports patient
+    # millimetres and MainWindow decides what the plan does with them.
+    plane_dragged = Signal(object)
+    plane_placed = Signal(object)
+    trace_finished = Signal(object)     # the loop the scissors closed
+    stroke_finished = Signal(object)    # the line freehand dragged
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -63,6 +69,11 @@ class QuadViewer(QWidget):
         for view in (self.axial_view, self.sagittal_view, self.coronal_view):
             view.slice_changed.connect(self._on_slice_changed)
             view.voxel_clicked.connect(self._on_voxel_clicked)
+
+        self.view_3d.plane_dragged.connect(self.plane_dragged.emit)
+        self.view_3d.plane_placed.connect(self.plane_placed.emit)
+        self.view_3d.trace_finished.connect(self.trace_finished.emit)
+        self.view_3d.stroke_finished.connect(self.stroke_finished.emit)
 
         layout = QGridLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
@@ -134,6 +145,36 @@ class QuadViewer(QWidget):
         for view in self._slice_views:
             view.clear_masks()
         self.view_3d.clear_masks()
+
+    # ------------------------------------------------------ resection overlay
+    def crosshair_mm(self):
+        """Patient mm position of the crosshair (the centre of that voxel)."""
+        if self.ct_volume is None:
+            return None
+        x, y, z = self.crosshair
+        return self.ct_volume.voxel_to_patient((x + 0.5, y + 0.5, z + 0.5))
+
+    def show_cut_surface(self, surface) -> None:
+        self.view_3d.show_cut_surface(surface)
+
+    def show_resection(self, resected, remaining, visibility=None,
+                       margin_band=None) -> None:
+        self.view_3d.show_resection(resected, remaining, visibility=visibility,
+                                    margin_band=margin_band)
+
+    def set_resection_visible(self, region: str, visible: bool) -> None:
+        self.view_3d.set_resection_visible(region, visible)
+
+    def clear_resection(self) -> None:
+        self.view_3d.clear_resection()
+
+    # ------------------------------------------------------- cut tools in 3D
+    def set_cut_source(self, source) -> None:
+        """Tell the 3D pane where a tool started from, in cut terms."""
+        self.view_3d.set_cut_source(source)
+
+    def set_cut_tools_available(self, available: bool) -> None:
+        self.view_3d.set_tools_available(available)
 
     def set_window_width(self, width: float) -> None:
         self.window_width = max(float(width), 1.0)

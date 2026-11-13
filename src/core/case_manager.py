@@ -3,6 +3,7 @@
 
 from pathlib import Path
 from src.core.stuctures import STRUCTURE_BY_KEY, STRUCTURES, mask_filename
+from src.core.medical_volume import geometry_mismatch
 from src.io.nifti_io import load_nifti, save_nifti
 
 class CaseManager: # The source may be either a NIfTI volume or a DICOM folder.
@@ -100,8 +101,9 @@ class CaseManager: # The source may be either a NIfTI volume or a DICOM folder.
  
         keys : structure keys to load (default: every structure that has a file).
  
-        A mask is used only if its array shape equals the CT's; a mask from a
-        geometrically different volume must never be shown over this CT.
+        A mask is used only if it sits on the CT's own grid (shape, spacing,
+        origin and direction); a mask from a geometrically different volume
+        must never be shown over this CT.
         One unreadable file does not stop the others from loading.
         Returns the masks loaded by THIS call.
         """
@@ -121,8 +123,9 @@ class CaseManager: # The source may be either a NIfTI volume or a DICOM folder.
             except Exception as error:
                 print(f"[CaseManager] Could not read {path.name}: {error}")
                 continue
-            if mask.voxel_data.shape != self.ct_volume.voxel_data.shape:
-                print(f"[CaseManager] {path.name} does not match this CT - skipped.")
+            problem = geometry_mismatch(self.ct_volume, mask, path.name)
+            if problem:
+                print(f"[CaseManager] {problem} - skipped.")
                 continue
             found[structure.key] = mask
  
@@ -173,8 +176,9 @@ class CaseManager: # The source may be either a NIfTI volume or a DICOM folder.
             raise RuntimeError("Cannot assign a mask because no CT volume is loaded.")
         if key not in STRUCTURE_BY_KEY:
             raise KeyError(f"Unknown structure: {key}")
-        if mask_volume.voxel_data.shape != self.ct_volume.voxel_data.shape:
-            raise ValueError(f"The '{key}' mask dimensions do not match the CT volume.")
+        problem = geometry_mismatch(self.ct_volume, mask_volume, f"'{key}' mask")
+        if problem:
+            raise ValueError(problem)
         self.masks[key] = mask_volume
  
     def set_liver_mask(self, mask_volume):
