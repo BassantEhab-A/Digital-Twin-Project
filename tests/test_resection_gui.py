@@ -845,3 +845,115 @@ def test_only_the_visible_structures_are_drawn(qapp, engine):
     drawn = viewer_3d.overlay_masks(masks, {**ALL_REGIONS_ON, "resected": False})
 
     assert set(drawn) == {"remaining", "margin"}
+
+
+# ------------------------------------------------ what the mouse leaves behind
+@pytest.mark.parametrize("method", ["multi_plane", "spline", "bezier"])
+def test_a_dragged_plane_keeps_the_method_the_user_selected(qapp, engine, tab, method):
+    """The 3D mouse places a plane, and a plane is not a reason to change the cut.
+
+    Before, grabbing a surface in the pane wrote the method back to "flat plane":
+    a wedge or an island the user had chosen was replaced by whatever the drag
+    was, so the second gesture after selecting a method undid the first.
+    """
+    select_method(tab, method)
+    point, normal = (3.0, 2.0, 11.0), (0.6, 0.0, 0.8)
+
+    tab.place_plane(point, normal)
+
+    cut = tab.current_cut()
+    assert isinstance(cut, {"multi_plane": MultiPlaneCut, "spline": SplineCut,
+                            "bezier": BezierCut}[method])
+    assert tab.current_method == method
+    assert np.allclose(cut.frame()[1], normal / np.linalg.norm(normal))
+
+
+def test_shaping_the_surface_does_not_lose_the_dragged_plane(tab):
+    """A radius or a bulge says nothing about where the plane sits (see above)."""
+    select_method(tab, "bezier")
+    point, normal = (3.0, 2.0, 11.0), (0.6, 0.0, 0.8)
+    tab.place_plane(point, normal)
+
+    tab.method_sliders["bezier"].slider.setValue(-12)
+
+    bulged = tab.current_cut()
+    assert np.allclose(bulged.frame()[0], point)
+    assert np.allclose(bulged.frame()[1], normal / np.linalg.norm(normal))
+
+
+def test_a_flipped_dragged_plane_survives_a_change_of_method(tab):
+    """Flip is about the side the plane takes, so the plane keeps being the input."""
+    select_method(tab, "plane")
+    point, normal = (3.0, 2.0, 11.0), (0.6, 0.0, 0.8)
+    tab.place_plane(point, normal)
+
+    tab.flip_side()
+    select_method(tab, "bezier")
+
+    assert isinstance(tab.current_cut(), BezierCut)
+    assert np.allclose(tab.current_cut().frame()[1],
+                       -np.asarray(normal) / np.linalg.norm(normal))
+
+
+def test_a_surface_that_misses_the_liver_has_nothing_to_draw(qapp, engine, tab):
+    """An empty mesh is one PyVista refuses, and a raise here would stop the pane.
+
+    The viewer's rebuild ends by switching its tools on; a surface with no
+    points has to be reported as "nothing to show", not as an exception.
+    """
+    cut_surface = pytest.importorskip("src.gui.viewer.cut_surface")
+    select_method(tab, "bezier")
+
+    # The organ of this case spans z 11-29 mm, so this plane cannot touch it.
+    tab.place_plane((0.0, 0.0, 1e4), (0.0, 0.0, 1.0))
+
+    assert cut_surface.build_cut_surface(tab.current_cut(), engine.ct_volume,
+                                         engine.liver_mask.voxel_data) is None
+
+
+def test_the_liver_mesh_shows_what_the_volume_counts(qapp, engine):
+    """A component in the mask is tissue in the numbers, so it is in the picture."""
+    viewer_3d = pytest.importorskip("src.gui.viewer.viewer_3d")
+    from src.core.stuctures import STRUCTURE_BY_KEY
+    from src.resection_module.resection_volumetry import volume_cm3
+
+    assert STRUCTURE_BY_KEY["liver"].keep_largest is False
+
+    two_pieces = (box_mask(SHAPE, 2, 5, 3, 6, 4, 7)          # 4 x 4 x 4 voxels
+                  | box_mask(SHAPE, 9, 10, 10, 11, 10, 11))   # and 2 x 2 x 2
+    whole = viewer_3d.build_mask_mesh(engine.ct_volume, two_pieces)
+    largest_only = viewer_3d.build_mask_mesh(engine.ct_volume, two_pieces,
+                                             keep_largest=True)
+
+    assert whole.n_points > largest_only.n_points
+    assert volume_cm3(two_pieces, engine.ct_volume.spacing) == pytest.approx(
+        72 * float(np.prod(engine.ct_volume.spacing)) / 1000.0)
+
+
+# ------------------------------------------------------------------ the export
+def test_the_accepted_plan_is_exportable_without_a_live_preview(tab, engine):
+    """Confirming hands the panel the plan, which is what the button writes."""
+    assert not tab.export_button.isEnabled()
+
+    tab.place_plane(tuple(engine.liver_centre_mm), (0.0, 1.0, 0.0))
+    engine.confirm(engine.plan(tab.current_cut()))
+    tab.show_plan(engine.accepted_state())
+
+    assert tab.export_button.isEnabled()
+
+
+def test_the_export_prefers_the_preview_and_falls_back_to_the_plan(engine):
+    """The choice MainWindow makes, without a render window to ask it."""
+    from src.gui.main_window import plan_to_export
+
+    plane = CuttingPlane(point=engine.liver_centre_mm, normal=(0.0, 1.0, 0.0))
+    preview = engine.plan(plane)
+    engine.confirm(preview)
+
+    assert plan_to_export(preview, engine) is preview
+    # `accepted_state` measures the plan afresh each time, so the question is
+    # which plan it returns, not which object.
+    written = plan_to_export(None, engine)
+    assert written.confirmed
+    assert written.cut_label == engine.accepted_state().cut_label
+    assert plan_to_export(None, None) is None

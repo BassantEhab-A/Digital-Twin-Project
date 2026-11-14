@@ -61,7 +61,9 @@ def build_level_set_surface(cut: Cut, ct_volume, liver_mask,
     image.point_data["distance"] = scalars.ravel(order="F")
     mesh = image.contour([0.0], scalars="distance", method="marching_cubes")
     if mesh.n_points == 0:
-        return mesh
+        # A surface that misses the organ entirely has nothing to show, and an
+        # empty mesh is one PyVista refuses to draw.
+        return None
 
     # Coarse index space -> patient millimetres, on the grid's own geometry.
     mesh.points = grid.voxel_to_patient(np.asarray(mesh.points, dtype=float))

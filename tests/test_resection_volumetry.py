@@ -130,3 +130,38 @@ def test_the_engine_reports_overlap_between_the_halves():
     result.resected.voxel_data |= result.remaining.voxel_data      # both halves win
     problems = result.partition_problems(engine.liver_mask.voxel_data)
     assert any("both resected and remaining" in p for p in problems)
+
+
+# ------------------------------------------------------ a liver with no denominator
+def test_an_empty_liver_has_no_percentages():
+    """Nothing to divide by is not a percentage: the counts are the whole answer.
+
+    An accepted plan can take the organ, and the next preview is then measured
+    against an empty liver - which used to raise ZeroDivisionError inside the
+    worker and show the user a failure dialog instead of a result.
+    """
+    ct, engine = liver_case()
+    nothing = np.zeros(ct.voxel_data.shape, dtype=np.uint8)
+    result = engine.plan(CuttingPlane(point=(0.0, 0.0, 1e6), normal=(0, 0, 1)))
+    result.resected = with_voxel_data(ct, nothing)
+    result.remaining = with_voxel_data(ct, nothing)
+
+    measurements = measure_resection(ct, nothing, result)
+
+    assert measurements["total_liver_cm3"] == 0.0
+    assert measurements["resected_percent"] == 0.0
+    assert measurements["flr_percent"] == 0.0
+    assert conservation_problems(measurements) == []
+
+
+def test_a_cut_after_the_organ_is_gone_says_what_happened():
+    ct, engine = liver_case()
+    took_everything = CuttingPlane(point=engine.liver_centre_mm,
+                                   normal=(0, 0, 1)).translated(-50.0)
+    engine.confirm(engine.plan(took_everything))
+
+    result = engine.plan(CuttingPlane(point=engine.liver_centre_mm, normal=(0, 0, 1)))
+
+    assert result.measurements["total_liver_cm3"] == 0.0
+    assert result.measurements["flr_percent"] == 0.0
+    assert any("left no liver" in warning for warning in result.warnings)

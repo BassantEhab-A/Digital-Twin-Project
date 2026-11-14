@@ -37,6 +37,32 @@ def box_mask(shape, z0, z1, y0, y1, x0, x1):
     return mask
 
 
+def l_mask(shape, box, notch):
+    """A convex box with a smaller box taken out of it: an L, so concave.
+
+    A concave mask is the one that catches an algorithm that only ever checked
+    a bounding box - the box of the liver and the liver itself disagree about
+    a corner that has been cut out of it, and a cut through that corner can
+    only be measured right by counting voxels.
+    """
+    mask = box_mask(shape, *box)
+    mask[notch[0]:notch[1] + 1, notch[2]:notch[3] + 1, notch[4]:notch[5] + 1] = 0
+    return mask
+
+
+def two_blob_mask(shape, first, second):
+    """Two disconnected pieces of tissue, as a post-operative remnant can be.
+
+    `keep_largest` policies and any meshing step are the interesting failures
+    here: the volume of two blobs is the sum of the two, and a mask with two
+    components must still partition exactly.
+    """
+    mask = box_mask(shape, *first)
+    mask |= box_mask(shape, *second)
+    return mask
+
+
+
 def sphere_mask(shape, centre_ijk, radius_mm, spacing):
     """Binary mask of a sphere measured from voxel centres, in millimetres.
 

@@ -762,9 +762,12 @@ class VolumeViewer3D(QWidget):
                 name=name, reset_camera=False, render=False,
             )
 
-        if self._cut_surface is None or self._plane_tool.active:
+        if self._cut_surface is None or self._plane_tool.active \
+                or self._cut_surface.n_points == 0:
             # While the widget is in the scene it *is* the cutting plane, drawn
-            # in the same patient millimetres the voxel maths uses.
+            # in the same patient millimetres the voxel maths uses. An empty mesh
+            # is not drawable either: `add_mesh` raises, and an exception here
+            # would leave the scene unfinished and its tools switched off.
             self._remove_actor(CUT_SURFACE_ACTOR)
         else:
             self.plotter.add_mesh(

@@ -35,13 +35,18 @@ def measure_resection(ct_volume, liver_mask, result) -> dict:
     resected = volume_cm3(result.resected.voxel_data, spacing)
     remaining = volume_cm3(result.remaining.voxel_data, spacing)
 
+    # Tissue the plan already took away leaves nothing to divide by, and a
+    # percentage of an empty liver is not a measurement: the shares report 0 and
+    # the engine says in words what the empty remnant means.
+    percent_of_liver = 100.0 / total if total else 0.0
+
     return {
         "voxel_mm3": float(np.prod(spacing)),
         "total_liver_cm3": total,
         "resected_cm3": resected,
         "remaining_cm3": remaining,
-        "resected_percent": 100.0 * resected / total,
-        "flr_percent": 100.0 * remaining / total,
+        "resected_percent": resected * percent_of_liver,
+        "flr_percent": remaining * percent_of_liver,
     }
 
 

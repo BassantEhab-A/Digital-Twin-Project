@@ -39,6 +39,18 @@ from src.resection_module.resection_runner import ResectionWorker
 from src.segmentation_module.segmentation_runner import SegmentationWorker
 
 
+def plan_to_export(preview, engine):
+    """Which plan the Export button writes down: the preview, else the accepted one.
+
+    Confirming hands the panel the accepted plan and drops the preview, so a
+    button that only knew about previews would go quiet exactly when the plan is
+    worth keeping. Nothing on screen and nothing accepted is nothing to write.
+    """
+    if preview is not None:
+        return preview
+    return None if engine is None else engine.accepted_state()
+
+
 class MainWindow(QMainWindow):
     """Main graphical interface for the Liver Digital Twin."""
 
@@ -627,21 +639,21 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Resection failed.")
 
     def export_resection_plan(self):
-        """Write the previewed plan, its numbers and its masks to the case folder.
+        """Write the plan on screen, its numbers and its masks to the case folder.
 
         Everything lands in one overwritten `resection` directory inside the
         case's results: a plan someone cannot find again is a plan that gets
         re-run from memory.
         """
-        if self.resection_engine is None or self.resection_preview is None:
+        result = plan_to_export(self.resection_preview, self.resection_engine)
+        if result is None:
             return
 
         try:
             directory = self.case_manager.get_results_directory() / "resection"
-            written = write_report(
-                directory, build_report(self.resection_preview,
-                                        self.resection_engine),
-                self.resection_preview)
+            written = write_report(directory,
+                                   build_report(result, self.resection_engine),
+                                   result)
         except Exception as error:
             QMessageBox.critical(self, "Unable to Export Plan", str(error))
             self.statusBar().showMessage("Plan export failed.")

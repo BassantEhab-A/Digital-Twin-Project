@@ -93,6 +93,8 @@ MEASUREMENT_ROWS = (
 
 def to_markdown(report: dict) -> str:
     """The same data as a page somebody can read without the application."""
+    status = ("confirmed plan" if report["confirmed"]
+              else "preview, not confirmed")
     lines = [
         "# Virtual liver resection plan",
         "",
@@ -113,6 +115,7 @@ def to_markdown(report: dict) -> str:
         "## Cutting surface",
         "",
         f"- Method: **{report['cut']['label']}**",
+        f"- Status: {status}",
         f"- Margin asked for: {_fmt(report['margin_mm'], ' mm')}",
         f"- Parameters: `{json.dumps(report['cut']['parameters'], sort_keys=True)}`",
         "",

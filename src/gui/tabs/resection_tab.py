@@ -142,7 +142,8 @@ class ResectionTab(QWidget):
         super().__init__()
         self._engine = None
         self._centre = None                    # plane pivot, patient mm
-        self._placed_cut = None                # a cut placed with the mouse in 3D
+        self._placed_cut = None                # a whole cut taken from the mouse
+        self._placed_plane = None              # a plane taken from the mouse
         self._preview = None                   # last computed ResectionResult
         self._plan = None                      # what the accepted operations make
         self._confirmed = False
@@ -212,7 +213,7 @@ class ResectionTab(QWidget):
         self.method_sliders["bezier"].set_range(-30, 30, 10)
         self.depth_slider.set_range(2, int(DEFAULT_SWEEP_MM), 20)
         for slider in (*self.method_sliders.values(), self.depth_slider):
-            slider.value_changed.connect(self._on_control_moved)
+            slider.value_changed.connect(self._on_parameter_moved)
             cut_layout.addWidget(slider)
 
         self.method_parameters = {
@@ -320,7 +321,8 @@ class ResectionTab(QWidget):
         self._plan = None
         self._confirmed = False
         self._centre = None
-        self._placed_cut = None        # it belonged to the previous liver
+        self._placed_cut = None        # they belonged to the previous liver
+        self._placed_plane = None
         self.set_processing(False)
         if engine is None:
             self.cut_group.setEnabled(False)
@@ -422,16 +424,29 @@ class ResectionTab(QWidget):
                 plane = plane.rotated(TILT_AXES[name], slider.value)
         return plane.translated(self.position_slider.value)
 
+    def base_plane(self):
+        """The plane the selected method stands on: the dragged one, else the controls'.
+
+        A surface grabbed in the 3D view cannot be written back into three tilt
+        sliders and an offset, so the dragged plane is kept as it is until the
+        user moves a control - at which point the panel takes the description
+        back. What the mouse supplies is a plane, not a method, so the method
+        the user selected still shapes it.
+        """
+        if self._placed_plane is not None:
+            return self._placed_plane
+        return self.current_plane()
+
     def current_cut(self):
         """The cutting surface the plan uses: the placed one, else the controls'.
 
-        A surface grabbed in the 3D view cannot be written back into three tilt
-        sliders and a radius, so it is kept as it is until the user moves a
-        control - at which point the panel takes the description back.
+        A traced island or a drawn line is a whole surface, and the mouse that
+        made it cannot be described by the sliders; either of them is kept until
+        a control moves.
         """
         if self._placed_cut is not None:
             return self._placed_cut
-        plane = self.current_plane()
+        plane = self.base_plane()
         if plane is None:
             return None
 
@@ -478,6 +493,7 @@ class ResectionTab(QWidget):
             return
         self._centre = tuple(float(v) for v in point)
         self._placed_cut = None
+        self._placed_plane = None
         self._show_method_parameters()
         self._emit_cut()
 
@@ -488,10 +504,13 @@ class ResectionTab(QWidget):
         The sliders cannot describe it: they are three tilts off an anatomical
         axis, and a free drag is neither. So the dragged plane becomes the
         panel's answer until a control moves, which takes the description back.
-        `announce=False` follows the mouse without asking for a preview.
+        The method is left alone - the mouse places a plane, and the surface the
+        user selected still shapes it. `announce=False` follows the mouse
+        without asking for a preview.
         """
-        self._placed_cut = CuttingPlane(point=point, normal=normal)
-        self._show_method("plane")
+        self._placed_plane = CuttingPlane(point=point, normal=normal)
+        self._placed_cut = None
+        self._show_method_parameters()
         if announce:
             self._emit_cut()
 
@@ -544,7 +563,12 @@ class ResectionTab(QWidget):
         cut = self.current_cut()
         if cut is None or not hasattr(cut, "flipped"):
             return
-        self._placed_cut = cut.flipped()
+        if self._placed_cut is not None:
+            self._placed_cut = cut.flipped()
+        else:
+            # The plane is what has a side: the selected method shapes it again
+            # afterwards, so a bulged or hinged surface keeps doing what it did.
+            self._placed_plane = self.base_plane().flipped()
         self._emit_cut()
         self.preview_requested.emit()
 
@@ -557,10 +581,21 @@ class ResectionTab(QWidget):
     def _on_control_moved(self, *_args) -> None:
         """A control moved: the panel, not the mouse, describes the cut again."""
         self._placed_cut = None
+        self._placed_plane = None
         self._show_method_parameters()
         self._emit_cut()
 
+    def _on_parameter_moved(self, *_args) -> None:
+        """A method parameter moved: it reshapes the surface, plane included.
+
+        The radius of an island or the bulge of a curved surface says nothing
+        about where the plane sits, so a plane grabbed in the 3D view is not
+        thrown away by a slider that only changes its shape.
+        """
+        self._emit_cut()
+
     def _on_method_changed(self, _index: int) -> None:
+        """The whole surface is a different question now; the placed plane stays."""
         self._placed_cut = None
         self._show_method_parameters()
         self._emit_cut()
@@ -592,8 +627,11 @@ class ResectionTab(QWidget):
         self.confirm_button.setEnabled(ready and self._preview is not None
                                        and not self._confirmed)
         self.cancel_button.setEnabled(self._preview is not None or self._confirmed)
-        # A plan nobody has previewed has nothing to write down.
-        self.export_button.setEnabled(ready and self._preview is not None)
+        # A cut nobody has previewed, and a plan nobody has confirmed, both have
+        # nothing to write down; either one on its own is worth a report.
+        self.export_button.setEnabled(ready
+                                      and (self._preview is not None
+                                           or self._plan is not None))
         self.flip_button.setEnabled(ready
                                     and hasattr(self.current_cut(), "flipped"))
         history = getattr(self._engine, "history", None)

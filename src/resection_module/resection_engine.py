@@ -141,7 +141,7 @@ class ResectionEngine:
         # pays for building them and every later one does not.
         result.resectogram = self.resectogram(cut, margin_mm)
 
-        result.warnings.extend(self._partition_warnings(result))
+        result.warnings.extend(self._partition_warnings(result, base))
         result.warnings.extend(conservation_problems(result.measurements))
         result.warnings.extend(plan_problems(result.measurements))
         result.warnings.extend(result.partition_problems(base))
@@ -204,6 +204,9 @@ class ResectionEngine:
                       f"{'operation' if self.history.count == 1 else 'operations'}",
             cut_parameters={"operations": self.history.parameters()},
         )
+        # These operations are the ones the user agreed to take, so a report
+        # written from this state says so instead of looking like a preview.
+        result.confirmed = True
         result.measurements = measure_resection(
             self.ct_volume, self.liver_mask.voxel_data, result)
         result.measurements["accepted_operations"] = self.history.count
@@ -248,8 +251,16 @@ class ResectionEngine:
                              self.ct_volume.voxel_data.shape)
         return with_voxel_data(self.ct_volume, full)
 
-    def _partition_warnings(self, result: ResectionResult) -> list:
-        """Plain-language notes about a degenerate cut."""
+    def _partition_warnings(self, result: ResectionResult, liver) -> list:
+        """Plain-language notes about a degenerate cut.
+
+        A liver with no voxels in it is not the cut's fault: the accepted plan
+        already took the organ, so that is what the note says, and the two
+        ordinary messages would only point at the wrong thing.
+        """
+        if not np.any(liver):
+            return ["The accepted plan left no liver for this cut to divide."]
+
         warnings = []
         if result.resected_voxels == 0:
             warnings.append("This cut removes no liver - the surface misses the organ.")

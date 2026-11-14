@@ -53,8 +53,10 @@ _COUINAUD_COLORS = (
 
 def _build_registry():
     items = [
+        # The mesh shows exactly the voxels the volumetry counts, so nothing the
+        # user sees on a component is missing from the numbers beside it.
         Structure("liver", "Liver", "liver", "total", "#d98c7a", 0,
-                  required=True, keep_largest=True),
+                  required=True),
         # layer 1 = couinaud (drawn over liver, under vessels)
         Structure("liver_vessels", "Hepatic vessels", "vessels",
                   "liver_vessels", "#3b82f6", 2),

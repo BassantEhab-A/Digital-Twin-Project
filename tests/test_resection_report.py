@@ -254,3 +254,20 @@ def test_a_cut_without_a_margin_exports_two_masks(engine, tmp_path):
 
     assert [path.name for path in written] == [
         "plan.json", "plan.md", "resected.nii.gz", "remaining.nii.gz"]
+
+
+def test_the_page_says_whether_the_plan_was_confirmed(engine):
+    """A printout of a preview must not read like a plan somebody agreed to.
+
+    Exporting after confirming used to write the accepted plan with the preview's
+    flag, so the only copy leaving the room described a cut nobody had agreed to
+    take - and said nothing about the operations that had.
+    """
+    assert "preview, not confirmed" in to_markdown(reported(engine))
+
+    engine.confirm(engine.plan(plane(), margin_mm=MARGIN_MM))
+    accepted = engine.accepted_state()
+
+    page = to_markdown(build_report(accepted, engine, generated_utc=STAMP))
+    assert "- Status: confirmed plan" in page
+    assert f"- Method: **{accepted.cut_label}**" in page

@@ -5,6 +5,11 @@ the original liver never changes, each accepted cut divides what the previous
 ones left, undo/redo/reset move the plan without moving the data, the halves of
 the whole plan still partition the liver, and a written plan rebuilds to the
 same voxels.
+
+The volumes and percentages are checked against `validation_reference` - the
+float64 grid and the textbook plane equation - rather than against another
+number the same engine reported, because a plan's arithmetic is exactly the
+place where agreeing with itself proves nothing.
 """
 import numpy as np
 import pytest
@@ -13,12 +18,14 @@ from src.resection_module.cutting_plane import CuttingPlane
 from src.resection_module.geometry import place_in_bbox, with_voxel_data
 from src.resection_module.resection_engine import ResectionEngine
 from src.resection_module.resection_history import ResectionHistory
-from src.resection_module.resection_volumetry import volume_cm3
 from synthetic import box_mask, make_volume
+import validation_reference as ref
 
 SHAPE = (14, 16, 16)
 SPACING = (1.0, 1.5, 2.0)
+ORIGIN = (0.0, -4.0, 6.0)
 LIVER_BOX = (2, 11, 3, 12, 4, 13)
+IDENTITY = (1, 0, 0, 0, 1, 0, 0, 0, 1)
 
 # The liver above spans x 4.5-13.5, y 1.25-14.75, z 11-29 mm, so each of these
 # takes a corner of it and neither takes all of it.
@@ -28,7 +35,7 @@ SLICE_OFF_THE_RIGHT = CuttingPlane(point=(9.0, 0.0, 0.0), normal=(1.0, 0.0, 0.0)
 
 def engine_with_liver():
     ct = make_volume(np.zeros(SHAPE, dtype=np.int16), spacing=SPACING,
-                     origin=(0.0, -4.0, 6.0))
+                     origin=ORIGIN)
     masks = {"liver": with_voxel_data(ct, box_mask(SHAPE, *LIVER_BOX))}
     return ResectionEngine(ct, masks)
 
@@ -40,8 +47,20 @@ def history_of(cuts):
     return engine, engine.history
 
 
-def accepted_volume(crop):
-    return volume_cm3(crop, SPACING)
+def reference_plan(cuts):
+    """The grid, the liver, and what the reference says survives these cuts.
+
+    Each cut keeps the voxels on the negative side of its own plane, which is
+    the convention the engine documents - an on-surface voxel is left behind -
+    and is recomputed here in float64 from the plane equation, voxel centre by
+    voxel centre.
+    """
+    grid = ref.Grid(SHAPE, SPACING, ORIGIN, IDENTITY)
+    liver = box_mask(SHAPE, *LIVER_BOX) > 0
+    left = liver.copy()
+    for cut in cuts:
+        left = left & ~ref.plane_removed(grid, cut.point, cut.normal)
+    return grid, liver, left
 
 
 # ----------------------------------------------------------------------- the list
@@ -95,10 +114,22 @@ def test_a_second_cut_divides_only_what_the_first_left():
     second = engine.plan(SLICE_OFF_THE_RIGHT)
 
     step = second.resected.voxel_data > 0
+    grid, liver, left_by_reference = reference_plan([SLICE_OFF_THE_TOP])
+
     assert np.array_equal(step, after_first & second_removes)
     assert not np.any(step & ~after_first), "a piece already taken cannot be taken again"
+    # The remnant of the first cut, described without the engine: the liver's
+    # five slices below z = 20 mm, 10 x 10 voxels each, so the tissue the
+    # second cut starts from is 10 mm of x by 15 mm of y by 10 mm of z.
+    assert np.array_equal(after_first, left_by_reference)
+    assert int(np.count_nonzero(liver)) == 1000
+    assert int(np.count_nonzero(left_by_reference)) == 500
     assert second.measurements["total_liver_cm3"] == pytest.approx(
-        accepted_volume(after_first))
+        grid.volume_cm3(left_by_reference))
+    assert second.measurements["total_liver_cm3"] == pytest.approx(
+        10.0 * 15.0 * 10.0 / 1000.0)
+    assert second.measurements["resected_cm3"] + second.measurements[
+        "remaining_cm3"] == pytest.approx(grid.volume_cm3(left_by_reference))
 
 
 def test_the_plan_numbers_are_cumulative_and_the_step_numbers_are_not():
@@ -178,12 +209,21 @@ def test_no_operation_ever_writes_on_the_original_mask():
 
 def test_a_measured_plan_reports_no_conservation_problem():
     engine, _ = history_of([SLICE_OFF_THE_TOP])
+    grid, liver, left_by_reference = reference_plan([SLICE_OFF_THE_TOP])
 
     state = engine.accepted_state()
     preview = engine.plan(SLICE_OFF_THE_RIGHT)
 
-    assert state.measurements["flr_percent"] == pytest.approx(
-        state.measurements["plan_flr_percent"])
+    # One accepted cut leaves the same remnant measured two ways, so the two
+    # percentages agreeing would prove nothing. What they both have to equal is
+    # the reference count: 500 voxels of the 1000 the liver was made of.
+    assert np.array_equal(state.remaining.voxel_data > 0, left_by_reference)
+    assert state.measurements["flr_percent"] == pytest.approx(50.0)
+    assert state.measurements["plan_flr_percent"] == pytest.approx(
+        100.0 * int(np.count_nonzero(left_by_reference))
+        / int(np.count_nonzero(liver)))
+    assert state.measurements["plan_resected_cm3"] == pytest.approx(
+        grid.volume_cm3(liver & ~left_by_reference))
     assert not any("not conserved" in warning for warning in state.warnings)
     assert not any("does not account" in warning for warning in preview.warnings)
 
