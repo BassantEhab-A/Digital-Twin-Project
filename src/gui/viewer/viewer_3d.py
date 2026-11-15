@@ -18,8 +18,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from src.core.stuctures import STRUCTURE_BY_KEY
-from src.gui.viewer.cut_tools import FreehandStrokeTool, PlaneDragTool, ScissorsTool
+from src.gui.viewer.cut_tools import PlaneDragTool, ScissorsTool
+from src.gui.viewer.mesh_clip import clip_liver_mesh
 from src.gui.viewer.pane_header import PaneHeader
+from src.resection_module.cutting_plane import CuttingPlane
 from src.resection_module.freehand import MIN_TRACE_POINTS, view_direction
 
 
@@ -41,6 +43,7 @@ RESECTED_COLOR = "#b3312c"     # specimen - what is taken away
 REMAINING_COLOR = "#2f9e5b"    # future liver remnant
 MARGIN_COLOR = "#f0a202"       # the at-risk band around the cut
 MARGIN_OPACITY = 0.85          # the halves still have to read through the band
+CUT_FACE_COLOR = "#c19a6b"     # the wound itself, where the halves were divided
 RESECTION_ACTOR_NAMES = {
     "resected": "resected_part",
     "remaining": "remaining_liver",
@@ -52,23 +55,19 @@ RESECTION_COLORS = {
     "margin": MARGIN_COLOR,
 }
 CUT_SURFACE_ACTOR = "cutting_surface"
+CUT_FACE_ACTOR = "cut_face"
 LIVER_KEY = "liver"              # replaced by the two halves during a plan
 RESECTION_REGIONS = (*RESECTION_ACTOR_NAMES, LIVER_KEY)
 
 # Interactive planning: the trace is the cut surface the user is still drawing,
 # so it is drawn in the cut surface's colour.
-TRACE_ACTOR = "freehand_trace"
-STROKE_ACTOR = "freehand_stroke"
+TRACE_ACTOR = "scissors_trace"
 TRACE_LINE_WIDTH = 3.0
 TRACE_POINT_SIZE = 12
 PLANE_TOOL_HINT = ("Drag the plane to cut. The halves and the numbers follow "
                    "when you release the mouse.")
 SCISSORS_HINT = ("Click around the region to take, then press Cut. The island "
                  "goes through the liver along the direction you are looking.")
-FREEHAND_HINT = ("Drag across the liver to draw the cut line: it becomes a plane "
-                 "swept along the direction you are looking, and the halves "
-                 "follow when you release. The other mouse buttons still move "
-                 "the view.")
 
 idle_message= "Run Segmentation to see the 3D structures."
 
@@ -131,7 +130,14 @@ def build_mask_mesh(volume, mask_zyx, keep_largest=False):
     if mesh.n_points == 0:
         return mesh  # empty mesh
 
-    mesh.points = volume.voxel_to_patient(np.asarray(mesh.points, dtype=float))
+    # A mask sample describes the voxel whose CENTRE sits at index + 0.5, which
+    # is how every other part of the app places these voxels (the slice
+    # crosshair, `axis_affine`, `liver_centre_mm`), so the surface the interpolator
+    # finds at fractional index p is really at p + 0.5. Without that the mesh sat
+    # half a voxel off from the same voxels' overlay, and a plane clipped against
+    # it took a slab half a voxel thicker or thinner than the mask partition.
+    mesh.points = volume.voxel_to_patient(
+        np.asarray(mesh.points, dtype=float) + 0.5)
 
     if keep_largest:
         mesh = mesh.extract_largest()
@@ -194,28 +200,25 @@ def _as_bounds(bounds):
     return ((bounds[0], bounds[1]), (bounds[2], bounds[3]), (bounds[4], bounds[5]))
 
 
-def build_trace_mesh(points, close: bool = True):
-    """The picked points of a freehand gesture, joined into the line they trace.
+def build_trace_mesh(points):
+    """The clicked points of a scissors trace, joined into the loop they draw.
 
     Patient millimetres, straight from the picker and deliberately unsmoothed:
-    showing the gap the hand left is how the user knows where the gesture still
-    has to go. `SplineCut` and the plane fit do the smoothing once it is over.
+    showing the gap the hand left is how the user knows where the loop still
+    has to go. `SplineCut` does the smoothing once the loop is over.
 
-    `close` is what separates the two gestures: a traced loop joins back to its
-    first click, a dragged line does not. Fewer than two points is not a line,
-    so there is nothing to draw.
+    Every click joins to the next and the last joins back to the first, so a
+    loop of four clicks reads as four edges. Fewer than two points is not a
+    line, so there is nothing to draw.
     """
     traced = np.asarray(points, dtype=float).reshape(-1, 3)
     if len(traced) < 2:
         return pv.PolyData()
 
     indices = np.arange(len(traced))
-    if close and len(traced) > 2:
-        # Every click joins to the next and the last joins back to the first, so
-        # a loop of four clicks reads as four edges. Two clicks cannot close.
-        pairs = np.column_stack([indices, np.roll(indices, -1)])
-    else:
-        pairs = np.column_stack([indices[:-1], indices[1:]])
+    pairs = (np.column_stack([indices, np.roll(indices, -1)])
+             if len(traced) > 2
+             else np.column_stack([indices[:-1], indices[1:]]))
     return pv.PolyData(traced, lines=np.column_stack([
         np.full(len(pairs), 2, dtype=np.int64), pairs]).ravel())
 
@@ -223,14 +226,12 @@ def build_trace_mesh(points, close: bool = True):
 class VolumeViewer3D(QWidget):
     """GPU-accelerated 3D view showing only the liver surface."""
 
-    # Three ways to place a cut with the mouse instead of the sliders (plan §7's
-    # interactive goal). All of them report patient millimetres and nothing
-    # else: what a plane, a loop or a line means for the plan is the resection
-    # module's business.
+    # Two ways to place a cut with the mouse instead of the sliders. Both
+    # report patient millimetres and nothing else: what a plane or a loop means
+    # for the plan is the resection module's business.
     plane_dragged = Signal(object)     # (point, normal), while the widget moves
     plane_placed = Signal(object)      # (point, normal), when the mouse comes up
     trace_finished = Signal(object)    # (points, normal), when the user cuts
-    stroke_finished = Signal(object)   # (points, normal), when the drag ends
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -240,25 +241,24 @@ class VolumeViewer3D(QWidget):
         self._meshes = {}          # key -> PolyData (cache)
         self._resection_meshes = {}  # region -> PolyData (cache)
         self._resection = None     # region -> MedicalVolume of the plan
+        self._clip_input = None    # the closed surface the plan divides, or None
+        self._clip = None          # (band drawn?, MeshClip) of that surface
         self._resection_visible = {"resected": True, "remaining": True,
                                    "margin": True, "liver": False}
         self._cut_surface = None   # PolyData of the cutting surface, patient mm
         self._scene_bounds = None
         self._scene_ready = False
         self._dirty = False
+        self._method = None        # the method being planned; picks the tool
+        self._tools_available = False  # the resection tab is being read
         self._trace = []           # clicked surface points, patient mm
-        self._stroke = ()          # the line being dragged, patient mm
         self._cut_source = None    # MainWindow's way of saying "start from here"
         self._build_ui()
         self._plane_tool = PlaneDragTool(self.plotter, parent=self)
         self._scissors = ScissorsTool(self.plotter, parent=self)
-        self._stroke_tool = FreehandStrokeTool(self.plotter, parent=self)
         self._plane_tool.dragged.connect(self._on_plane_dragged)
         self._plane_tool.released.connect(self._on_plane_released)
         self._scissors.clicked.connect(self._on_surface_clicked)
-        self._stroke_tool.progressed.connect(self._show_stroke)
-        self._stroke_tool.finished.connect(self._on_stroke_finished)
-        self._stroke_tool.cancelled.connect(self._drop_stroke)
         self._refresh_tool_buttons()
 
     def _build_ui(self) -> None:
@@ -280,26 +280,17 @@ class VolumeViewer3D(QWidget):
         tools_layout = QHBoxLayout(self.tools)
         tools_layout.setContentsMargins(4, 2, 4, 2)
         tools_layout.setSpacing(6)
-        self.plane_button = QPushButton("Drag plane")
-        self.plane_button.setCheckable(True)
-        self.plane_button.setToolTip(PLANE_TOOL_HINT)
-        self.plane_button.toggled.connect(self._on_plane_button)
         self.scissors_button = QPushButton("Scissors")
         self.scissors_button.setCheckable(True)
         self.scissors_button.setToolTip(SCISSORS_HINT)
         self.scissors_button.toggled.connect(self._on_scissors_button)
-        self.freehand_button = QPushButton("Freehand line")
-        self.freehand_button.setCheckable(True)
-        self.freehand_button.setToolTip(FREEHAND_HINT)
-        self.freehand_button.toggled.connect(self._on_freehand_button)
         self.cut_button = QPushButton("Cut")
         self.cut_button.clicked.connect(self._on_cut_clicked)
         self.cut_button.setVisible(False)
         self.clear_trace_button = QPushButton("Clear")
         self.clear_trace_button.clicked.connect(self.clear_trace)
         self.clear_trace_button.setVisible(False)
-        for button in (self.plane_button, self.scissors_button,
-                       self.freehand_button, self.cut_button,
+        for button in (self.scissors_button, self.cut_button,
                        self.clear_trace_button):
             button.setFixedHeight(22)
             tools_layout.addWidget(button)
@@ -313,28 +304,79 @@ class VolumeViewer3D(QWidget):
        # self.plotter.add_axes()   --- not added
 
     # ------------------------------------------------------------- the tools
-    def set_tools_available(self, available: bool) -> None:
-        """The tools need a liver to grab: no case, no mouse planning."""
-        self.tools.setVisible(bool(available))
+    def set_method(self, method) -> None:
+        """Which method the plan is being made of; only its tool holds the mouse.
+
+        The flat plane carries its widget with it: choosing that method puts the
+        plane into the scene ready to drag, and choosing anything else takes it
+        out again. The scissors are armed by their button, and a tool whose
+        geometry has just gone away gives the mouse back.
+        """
+        self._method = method
+        if method == "plane":
+            self._arm_plane_widget()
+        else:
+            self._disarm_plane_widget()
         self._refresh_tool_buttons()
 
+    def set_tools_available(self, available: bool) -> None:
+        """The tools need a liver to grab: no case, no mouse planning."""
+        self._tools_available = bool(available)
+        if not available:
+            # Giving the mouse back takes the widget's handles out of the scene
+            # too; hiding the row of buttons while one is still active would
+            # leave a plane the user cannot let go of.
+            self.stop_tools()
+        self.tools.setVisible(self._tools_available)
+        self._refresh_tool_buttons()
+        if self._tools_available:
+            self._arm_plane_widget()
+
     def start_plane_tool(self, point, normal) -> None:
-        """Hand the mouse to the plane widget, which sits on the current cut."""
+        """Arm the plane widget, which sits on the current cut."""
         if self._scene_bounds is None:
             return
         self.scissors_button.setChecked(False)
-        self.plane_button.setChecked(True)
         self._plane_tool.start(self._scene_bounds, point, normal)
         self._set_status(PLANE_TOOL_HINT)
         # The widget draws the plane itself and two coincident planes z-fight,
         # so the mesh version of the cut surface steps aside while it is active.
         self._refresh_resection()
 
+    def _arm_plane_widget(self) -> None:
+        """Put the plane widget in the scene when the Flat Plane method can use it.
+
+        Flat Plane must be the method, the resection tab must be the one being
+        read, the scene must be realised, and a plane must exist to sit on - any
+        no leaves the widget out, where the drawn surface is the picture
+        instead. Already armed is also a no: the widget stays where its user
+        left it.
+        """
+        if (self._method != "plane" or self._plane_tool.active
+                or not self._tools_available or not self._scene_ready):
+            return
+        cut = self._cut_source() if self._cut_source is not None else None
+        if cut is None or not hasattr(cut, "frame"):
+            return
+        self.start_plane_tool(*cut.frame())
+
+    def _disarm_plane_widget(self) -> None:
+        """Take the plane widget out; the drawn surface shows again."""
+        if not self._plane_tool.active:
+            return
+        self._plane_tool.stop()
+        self._set_status("")
+        self._refresh_resection()
+
+    def move_plane_widget(self, point, normal) -> None:
+        """Keep the armed widget on the plane the controls just described."""
+        if self._plane_tool.active:
+            self._plane_tool.move(point, normal)
+
     def stop_tools(self) -> None:
         """Give the mouse back to the camera. The trace stays on screen."""
-        self.plane_button.setChecked(False)
+        self._disarm_plane_widget()
         self.scissors_button.setChecked(False)
-        self.freehand_button.setChecked(False)
 
     def clear_trace(self) -> None:
         """Forget the clicks; the loop the user was drawing is not a cut yet."""
@@ -355,89 +397,14 @@ class VolumeViewer3D(QWidget):
         """
         self._cut_source = source
 
-    def _on_plane_button(self, checked: bool) -> None:
-        if not checked:
-            self._plane_tool.stop()
-            self._set_status("")
-            self._refresh_resection()      # the drawn surface shows again
-            return
-        self.scissors_button.setChecked(False)
-        self.freehand_button.setChecked(False)
-        cut = self._cut_source() if self._cut_source is not None else None
-        if cut is None:
-            return                         # nothing to grab: stay unchecked
-        self.start_plane_tool(*cut.frame())
-
     def _on_scissors_button(self, checked: bool) -> None:
         if checked:
-            self.plane_button.setChecked(False)
-            self.freehand_button.setChecked(False)
             self._scissors.start()
             self._set_status(SCISSORS_HINT)
         else:
             self._scissors.stop()
             self._set_status("")
         self._refresh_tool_buttons()
-
-    def _on_freehand_button(self, checked: bool) -> None:
-        if checked:
-            self.plane_button.setChecked(False)
-            self.scissors_button.setChecked(False)
-            self._stroke_tool.start(self._tissue_actors)
-            self._set_status(FREEHAND_HINT)
-        else:
-            self._stroke_tool.stop()
-            self._set_status("")
-        self._refresh_tool_buttons()
-
-    def _tissue_actors(self) -> list:
-        """The surfaces a line may be drawn on: anatomy, not the drawing aids.
-
-        The picker is told these in VTK's own pick list, so the box, the
-        orientation labels and the line already being dragged cannot answer a
-        hit - and a point picked off one of them would not be on the liver.
-        """
-        names = set(self.visible) & set(self.masks)
-        if self._resection:
-            names |= {RESECTION_ACTOR_NAMES[region]
-                      for region, shown in self._resection_visible.items()
-                      if shown and self._resection.get(region) is not None}
-        return [actor for name, actor in self.plotter.actors.items()
-                if name in names]
-
-    def _show_stroke(self, points) -> None:
-        """Draw the line as far as it has gone, so the hand sees its own stroke."""
-        self._stroke = tuple(points)
-        if len(self._stroke) < 2:
-            self._drop_stroke(render=False)
-            return
-        self.plotter.add_mesh(
-            build_trace_mesh(self._stroke, close=False), color=CUT_SURFACE_COLOR,
-            line_width=TRACE_LINE_WIDTH, name=STROKE_ACTOR,
-            reset_camera=False, pickable=False,
-        )
-
-    def _on_stroke_finished(self, points) -> None:
-        """The mouse came up: hand the line over, then clear it off the scene.
-
-        What the line means - a plane, and which side of it goes - is decided by
-        `resection_module.freehand`, so a stroke that is too short or too wobbly
-        to be a line comes back to the pane as a refusal, and the surface the
-        plan already had stays where it was.
-        """
-        self._drop_stroke(render=False)
-        if not points:
-            return                         # the drag never touched the liver
-        camera = self.plotter.camera
-        self.stroke_finished.emit(
-            (tuple(points), view_direction(camera.position, camera.focal_point)))
-
-    def _drop_stroke(self, render: bool = True) -> None:
-        """Forget the line being dragged: it belongs to this gesture only."""
-        self._stroke = ()
-        self._remove_actor(STROKE_ACTOR)
-        if render:
-            self.plotter.render()
 
     def _on_plane_dragged(self, plane) -> None:
         self.plane_dragged.emit(plane)
@@ -447,12 +414,16 @@ class VolumeViewer3D(QWidget):
 
     def _on_surface_clicked(self, point) -> None:
         self._trace.append(tuple(float(v) for v in point))
-        self.plotter.add_mesh(
-            build_trace_mesh(self._trace), color=CUT_SURFACE_COLOR,
-            line_width=TRACE_LINE_WIDTH, point_size=TRACE_POINT_SIZE,
-            render_points_as_spheres=True, name=TRACE_ACTOR,
-            reset_camera=False, pickable=False,
-        )
+        line = build_trace_mesh(self._trace)
+        if line.n_points:
+            # One click is a dot waiting for its second; an empty mesh is not
+            # drawable (`add_mesh` raises), and the click still counts.
+            self.plotter.add_mesh(
+                line, color=CUT_SURFACE_COLOR,
+                line_width=TRACE_LINE_WIDTH, point_size=TRACE_POINT_SIZE,
+                render_points_as_spheres=True, name=TRACE_ACTOR,
+                reset_camera=False, pickable=False,
+            )
         self._refresh_tool_buttons()
 
     def _on_cut_clicked(self) -> None:
@@ -464,11 +435,13 @@ class VolumeViewer3D(QWidget):
         self.scissors_button.setChecked(False)
 
     def _refresh_tool_buttons(self) -> None:
-        """What the mouse may do depends on whether there is a scene to grab."""
+        """What the mouse may do: a scene to grab, and a method whose geometry fits."""
         ready = self._scene_ready
-        self.plane_button.setEnabled(ready)
-        self.scissors_button.setEnabled(ready)
-        self.freehand_button.setEnabled(ready)
+        self.scissors_button.setEnabled(ready and self._method == "spline")
+        # A tool whose geometry has just gone away gives the mouse back; the
+        # unchecked toggle runs the button's own stop path.
+        if self._scissors.active and not self.scissors_button.isEnabled():
+            self.scissors_button.setChecked(False)
         tracing = bool(self._trace)
         self.cut_button.setVisible(tracing)
         self.clear_trace_button.setVisible(tracing)
@@ -488,6 +461,7 @@ class VolumeViewer3D(QWidget):
         self._meshes.clear()
         self._resection_meshes.clear()
         self._resection = None
+        self._drop_clip()
         self._cut_surface = None
         self.stop_tools()
         self._drop_trace()
@@ -500,19 +474,32 @@ class VolumeViewer3D(QWidget):
         self._refresh_resection()
 
     def show_resection(self, resected, remaining, visibility=None,
-                       margin_band=None) -> None:
+                       margin_band=None, cut=None, margin_mm: float = 0.0) -> None:
         """Display the specimen and the future liver remnant as separate surfaces.
 
         `margin_band` is the Stage 5 rim: liver tissue the user has declared too
         close to the surface. It is carved out of whichever half contains it, so
         the width of the band shows on the cut face itself.
+
+        `cut` asks for the other route: where the surface is a flat plane and the
+        liver is a closed mesh, the two halves come from clipping that mesh, and
+        what the user sees is the organ cut once, along one shared face, rather
+        than two staircases meeting without meeting. The masks still decide which
+        voxels are liver; the clip only divides them. See mesh_clip.
         """
         self._resection = {"resected": resected, "remaining": remaining,
-                           "margin": margin_band}
+                           "margin": margin_band, "cut": cut,
+                           "margin_mm": float(margin_mm)}
         self._resection_meshes.clear()
+        self._drop_clip()
         if visibility:
             self._resection_visible.update(visibility)
         self._refresh_resection()
+
+    def _drop_clip(self) -> None:
+        """Forget the clipped halves: they belong to the plan that made them."""
+        self._clip_input = None
+        self._clip = None
 
     def set_resection_visible(self, region: str, visible: bool) -> None:
         """Show or hide one overlay region (see RESECTION_REGIONS)."""
@@ -524,6 +511,7 @@ class VolumeViewer3D(QWidget):
     def clear_resection(self) -> None:
         self._resection = None
         self._resection_meshes.clear()
+        self._drop_clip()
         self._cut_surface = None
         self._refresh_resection()
 
@@ -573,6 +561,7 @@ class VolumeViewer3D(QWidget):
         self._meshes.clear()
         self._resection_meshes.clear()
         self._resection = None
+        self._drop_clip()
         self._cut_surface = None
         self._scene_bounds = None
         self.stop_tools()
@@ -681,6 +670,7 @@ class VolumeViewer3D(QWidget):
  
         self._scene_ready = True
         self._refresh_tool_buttons()
+        self._arm_plane_widget()
         self._set_status(
             "Not found: " + ", ".join(empty_labels) if empty_labels else ""
         )
@@ -743,13 +733,16 @@ class VolumeViewer3D(QWidget):
         """
         drawn = overlay_masks(self._resection or {}, self._resection_visible)
         rim_carved = self._resection_visible["margin"]
+        portions = self._clip_portions()
 
         for region, name in RESECTION_ACTOR_NAMES.items():
             data = drawn.get(region)
             if data is None:
                 self._remove_actor(name)
                 continue
-            mesh = self._resection_mesh((region, rim_carved), data)
+            mesh = None if portions is None else portions.get(region)
+            if mesh is None:
+                mesh = self._resection_mesh((region, rim_carved), data)
             if mesh.n_points == 0:
                 self._remove_actor(name)
                 continue
@@ -776,6 +769,21 @@ class VolumeViewer3D(QWidget):
                 show_edges=True, line_width=2.0,
                 name=CUT_SURFACE_ACTOR, reset_camera=False, render=False,
             )
+
+        if portions and self._clip is not None and self._clip[1].cut_faces:
+            # The clip's own answer to "where was the organ divided": the caps
+            # the two halves were given, lifted half a hair off them so the
+            # wound reads as its own surface instead of fighting them.
+            face_mesh = self._clip[1].cut_faces[0] \
+                if len(self._clip[1].cut_faces) == 1 \
+                else pv.merge(self._clip[1].cut_faces)
+            self.plotter.add_mesh(
+                face_mesh, color=CUT_FACE_COLOR,
+                name=CUT_FACE_ACTOR, reset_camera=False, render=False,
+            )
+        else:
+            self._remove_actor(CUT_FACE_ACTOR)
+
         if render:
             self.plotter.render()
 
@@ -795,3 +803,58 @@ class VolumeViewer3D(QWidget):
             finally:
                 QApplication.restoreOverrideCursor()
         return self._resection_meshes[key]
+
+    def _clip_portions(self):
+        """region -> clipped PolyData for this plan, or None to mesh from masks.
+
+        Two questions are asked once and remembered: which surface is being
+        clipped (the liver this plan divides, as one closed mesh - the expensive
+        part) and whether the band is drawn (a band is three portions instead of
+        two, and costs only the clip). Toggling the margin overlay therefore
+        re-clips; it never re-meshes.
+
+        None is not a failure. An island has no plane to clip with, and a liver
+        that is not one closed shell cannot be clipped safely; in both cases the
+        halves are meshed from their masks exactly as they were before this
+        existed.
+        """
+        plan = self._resection or {}
+        cut = plan.get("cut")
+        if self.ct_volume is None or not isinstance(cut, CuttingPlane):
+            # Asked before the mesh is built: an island is never going to clip,
+            # and paying a marching-cubes pass to be told so is not a trade.
+            return None
+
+        band = bool(self._resection_visible["margin"])
+        if self._clip is not None and self._clip[0] == band:
+            return self._clip[1].portions or None
+
+        if self._clip_input is None:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self._clip_input = build_mask_mesh(self.ct_volume,
+                                                   self._liver_to_divide())
+            finally:
+                QApplication.restoreOverrideCursor()
+
+        clip = clip_liver_mesh(self._clip_input, cut,
+                               plan.get("margin_mm", 0.0) if band else 0.0)
+        self._clip = (band, clip)
+        if clip.portions:
+            self._set_status(clip.summary())
+        elif clip.problem:
+            # A flat plane that could not be clipped is news worth saying.
+            self._set_status(clip.problem)
+        return clip.portions or None
+
+    def _liver_to_divide(self):
+        """The voxels of the liver this plan divides, as one (Z, Y, X) mask.
+
+        The two halves rather than the original segmentation: after an accepted
+        operation it is the liver that is left that gets cut again, and the
+        union of the plan's halves is exactly that.
+        """
+        plan = self._resection or {}
+        pieces = [np.asarray(plan[region].voxel_data) > 0
+                  for region in ("resected", "remaining")]
+        return pieces[0] | pieces[1]

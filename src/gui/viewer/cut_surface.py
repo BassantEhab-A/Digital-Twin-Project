@@ -1,9 +1,8 @@
 """The cutting surface as a mesh, for every method the tab can place.
 
 Keeping this out of `VolumeViewer3D` means the pane only ever receives a
-PolyData in patient millimetres: it never learns what a spline or a Bézier
-patch is, and the mapping from a `Cut` to its picture can be tested without a
-window.
+PolyData in patient millimetres: it never learns what a spline loop is, and the
+mapping from a `Cut` to its picture can be tested without a window.
 """
 from __future__ import annotations
 
@@ -45,8 +44,8 @@ def build_level_set_surface(cut: Cut, ct_volume, liver_mask,
     """The zero-distance set of any cut, meshed on a coarse grid.
 
     Every `Cut` can say how far a voxel centre sits from its own surface, so
-    one contour draws the wedge, the island and the curved patch alike - and
-    any method added later, without a new branch here.
+    one contour draws the island and any surface added later, without a new
+    branch here.
     """
     box = liver_bounding_box(
         liver_mask, voxels_for_mm(ct_volume.spacing_zyx, SURFACE_PADDING_MM))
@@ -65,7 +64,12 @@ def build_level_set_surface(cut: Cut, ct_volume, liver_mask,
         # empty mesh is one PyVista refuses to draw.
         return None
 
-    # Coarse index space -> patient millimetres, on the grid's own geometry.
-    mesh.points = grid.voxel_to_patient(np.asarray(mesh.points, dtype=float))
+    # The distance is defined at the coarse grid's voxel CENTRES, which sit half
+    # a coarse cell from its integer indices, so the zero crossing at fractional
+    # index p is at p + 0.5 - the same half-cell correction `axis_affine` makes
+    # when it measures. Without it the drawn surface sat between a quarter and a
+    # whole cell ahead of the plane that actually divides the liver.
+    mesh.points = grid.voxel_to_patient(
+        np.asarray(mesh.points, dtype=float) + 0.5)
     return mesh
 

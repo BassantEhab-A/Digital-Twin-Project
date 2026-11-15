@@ -38,7 +38,6 @@ class QuadViewer(QWidget):
     plane_dragged = Signal(object)
     plane_placed = Signal(object)
     trace_finished = Signal(object)     # the loop the scissors closed
-    stroke_finished = Signal(object)    # the line freehand dragged
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -73,7 +72,6 @@ class QuadViewer(QWidget):
         self.view_3d.plane_dragged.connect(self.plane_dragged.emit)
         self.view_3d.plane_placed.connect(self.plane_placed.emit)
         self.view_3d.trace_finished.connect(self.trace_finished.emit)
-        self.view_3d.stroke_finished.connect(self.stroke_finished.emit)
 
         layout = QGridLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
@@ -158,9 +156,10 @@ class QuadViewer(QWidget):
         self.view_3d.show_cut_surface(surface)
 
     def show_resection(self, resected, remaining, visibility=None,
-                       margin_band=None) -> None:
+                       margin_band=None, cut=None, margin_mm: float = 0.0) -> None:
         self.view_3d.show_resection(resected, remaining, visibility=visibility,
-                                    margin_band=margin_band)
+                                    margin_band=margin_band, cut=cut,
+                                    margin_mm=margin_mm)
 
     def set_resection_visible(self, region: str, visible: bool) -> None:
         self.view_3d.set_resection_visible(region, visible)
@@ -175,6 +174,14 @@ class QuadViewer(QWidget):
 
     def set_cut_tools_available(self, available: bool) -> None:
         self.view_3d.set_tools_available(available)
+
+    def set_method(self, method) -> None:
+        """Which method the plan is being made of; only its tool gets the mouse."""
+        self.view_3d.set_method(method)
+
+    def move_plane_widget(self, point, normal) -> None:
+        """Keep the flat plane's widget on the plane the controls describe."""
+        self.view_3d.move_plane_widget(point, normal)
 
     def set_window_width(self, width: float) -> None:
         self.window_width = max(float(width), 1.0)

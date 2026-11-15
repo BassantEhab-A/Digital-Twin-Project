@@ -101,6 +101,8 @@ class MainWindow(QMainWindow):
                             (self.segmentation_tab, "Segmentation"),
                             (self.resection_tab, "Resection")):
             self.tabs.addTab(self._scrollable(page), label)
+        self._resection_page = self.tabs.count() - 1
+        self.tabs.currentChanged.connect(self._on_tab_changed)
 
         # ------------------------------------------------------------
         # Right side: 2x2 quad viewer (axial / sagittal / coronal / 3D)
@@ -141,7 +143,6 @@ class MainWindow(QMainWindow):
         self.viewer.plane_dragged.connect(self._plane_is_being_dragged)
         self.viewer.plane_placed.connect(self._plane_was_placed)
         self.viewer.trace_finished.connect(self._island_was_traced)
-        self.viewer.stroke_finished.connect(self._line_was_drawn)
 
     @staticmethod
     def _scrollable(page: QWidget) -> QScrollArea:
@@ -505,7 +506,10 @@ class MainWindow(QMainWindow):
             return
 
         self.resection_tab.set_case(self.resection_engine)
-        self.viewer.set_cut_tools_available(True)
+        # Whether the plane and the mouse tools appear is the tab's and the
+        # scene's question to answer, and the answer is usually no: a
+        # segmentation has just finished, and the user is still on that tab.
+        self._on_tab_changed(self.tabs.currentIndex())
 
     def _reset_resection(self):
         self.resection_engine = None
@@ -520,10 +524,51 @@ class MainWindow(QMainWindow):
         A moved surface means different voxels, so a preview of the old one is
         no longer about this plan: both halves leave the scene with it (plan §9).
         """
+        self.viewer.set_method(self.resection_tab.method_combo.currentData())
         self.viewer.clear_resection()
         self.resection_preview = None
         self.resection_tab.reset_plan()
-        self.viewer.show_cut_surface(self._surface_mesh(cut))
+        self._draw_cut_surface(cut)
+
+    def _draw_cut_surface(self, cut) -> None:
+        """Put the surface in the scene, if this is the tab and the moment for it."""
+        self.viewer.show_cut_surface(
+            self._surface_mesh(cut) if self._planning_shown() else None)
+        # The armed widget is the plane's picture while the Flat Plane method is
+        # live, so a slider that moved the cut has to move the widget too, or
+        # the scene would show two different planes at once.
+        if cut is not None and hasattr(cut, "frame"):
+            self.viewer.move_plane_widget(*cut.frame())
+
+    def _planning_shown(self) -> bool:
+        """Whether the cutting plane belongs in the scene right now.
+
+        Three conditions, all of them the user's: this case has a liver to cut,
+        the Resection tab is the one being read, and a surface has actually been
+        chosen (§2A). A loaded CT and a finished segmentation are not a
+        resection, so until all three hold there is no plane across the organ -
+        and nothing else leaves the scene when this answer is no.
+        """
+        return (self.resection_engine is not None
+                and self.tabs.currentIndex() == self._resection_page
+                and self.resection_tab.method_selected)
+
+    def _on_tab_changed(self, _index: int) -> None:
+        """Leave the tab: the plane and its handles go. Enter it: they come back.
+
+        They come back on the cut that is current, which is why the answer is
+        drawn from the tab rather than remembered from the last emission: a
+        segmentation left behind, a preview left behind and an accepted plan
+        left behind all stay exactly as they were in the scene.
+        """
+        planning = (self.resection_engine is not None
+                    and self.tabs.currentIndex() == self._resection_page)
+        self.viewer.set_cut_tools_available(planning)
+        self.viewer.set_method(self.resection_tab.method_combo.currentData())
+        if self._planning_shown():
+            self._draw_cut_surface(self.resection_tab.current_cut())
+        else:
+            self.viewer.show_cut_surface(None)
 
     def _surface_mesh(self, cut):
         """The picture of `cut`: the liver neighbourhood bounds how far it is drawn."""
@@ -554,12 +599,6 @@ class MainWindow(QMainWindow):
     def _island_was_traced(self, trace):
         points, normal = trace
         if self.resection_tab.place_island(points, normal):
-            self.preview_resection()
-
-    def _line_was_drawn(self, stroke):
-        """A line dragged on the surface: the pane drew it, the maths reads it."""
-        points, view = stroke
-        if self.resection_tab.place_stroke(points, view):
             self.preview_resection()
 
     def preview_resection(self):
@@ -618,10 +657,15 @@ class MainWindow(QMainWindow):
         self.resection_tab.show_preview(result)
         self.viewer.show_resection(
             result.resected, result.remaining, self.resection_tab.visible_regions(),
-            margin_band=result.margin_band)
+            margin_band=result.margin_band, cut=result.cut,
+            margin_mm=result.measurements.get("safety_margin_mm", 0.0))
 
+        # The method the user is looking at is named, so a cut the scissors
+        # traced cannot be mistaken for a different kind of resection than the
+        # one it became.
         self.statusBar().showMessage(
-            result.warnings[0] if result.warnings else "Resection preview ready.")
+            result.warnings[0] if result.warnings
+            else f"{result.cut_label} preview ready.")
         self._recheck_pending_preview()
 
     def _resection_failed(self, error_message):
@@ -698,10 +742,17 @@ class MainWindow(QMainWindow):
             self.viewer.clear_resection()
             cut = self.resection_tab.current_cut()
             if cut is not None:
-                self.viewer.show_cut_surface(self._surface_mesh(cut))
+                self._draw_cut_surface(cut)
         else:
+            # A plan of one flat cut is still that cut, so it is shown the same
+            # way it was previewed: the same clipped halves, not a staircase
+            # version of them arriving the moment the user agrees. Two or more
+            # operations leave one plane that does not divide this liver, and the
+            # halves come from their masks.
+            cuts = self.resection_engine.history.cuts
             self.viewer.show_resection(state.resected, state.remaining,
-                                       self.resection_tab.visible_regions())
+                                       self.resection_tab.visible_regions(),
+                                       cut=cuts[0] if len(cuts) == 1 else None)
         self.statusBar().showMessage(message)
 
     def cancel_resection(self):

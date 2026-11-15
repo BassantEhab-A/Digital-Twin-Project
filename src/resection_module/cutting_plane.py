@@ -56,8 +56,8 @@ class Cut(ABC):
 
         Every method here is a plane or something built on one, and the
         resectogram needs to know which direction to look from. A surface with
-        more than one crossing along that direction - a wedge, the wall of an
-        island - is drawn where the tool first meets tissue.
+        more than one crossing along that direction - the wall of an island -
+        is drawn where the tool first meets tissue.
         """
 
     def signed_distance_mm(self, volume: MedicalVolume,
@@ -105,6 +105,38 @@ def in_plane_axes(normal) -> tuple[np.ndarray, np.ndarray]:
     u = unit(helper - normal * np.dot(helper, normal))
     v = np.cross(normal, u)
     return u, v
+
+
+def tilt_angles(normal) -> tuple[str, dict[str, float]]:
+    """The anatomical axis and tilt angles, in degrees, that rebuild this normal.
+
+    The inverse of the control rig: a plane is built by rotating an axis normal
+    about X, then Y, then Z, so a normal has an exact expression back whenever
+    it leans on some anatomical axis by a non-negative dot product - and the
+    axis it leans on most always reaches at least 1/sqrt(3), unless it leans
+    away from all three at once. ValueError says the rig cannot describe the
+    normal, rather than returning angles for a different plane.
+    """
+    n = unit(normal)
+    dots = {name: float(n @ np.asarray(axis)) for name, axis in AXIS_NORMALS.items()}
+    axis = max(dots, key=dots.get)
+    if dots[axis] < 0.0:
+        raise ValueError("the normal leans away from every anatomical axis")
+
+    clamped = np.clip(n, -1.0, 1.0)
+    if axis == "axial":      # n = (cos gx sin gy, -sin gx, cos gx cos gy)
+        angles = {"X": float(np.degrees(np.arcsin(-clamped[1]))),
+                  "Y": float(np.degrees(np.arctan2(clamped[0], clamped[2]))),
+                  "Z": 0.0}
+    elif axis == "coronal":  # n = (-cos gx sin gz, cos gx cos gz, sin gx)
+        angles = {"X": float(np.degrees(np.arcsin(clamped[2]))),
+                  "Y": 0.0,
+                  "Z": float(np.degrees(np.arctan2(-clamped[0], clamped[1])))}
+    else:                    # sagittal: n = (cos gy cos gz, cos gy sin gz, -sin gy)
+        angles = {"X": 0.0,
+                  "Y": float(np.degrees(np.arcsin(-clamped[2]))),
+                  "Z": float(np.degrees(np.arctan2(clamped[1], clamped[0])))}
+    return axis, angles
 
 
 @dataclass(frozen=True)

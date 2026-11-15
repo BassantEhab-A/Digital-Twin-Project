@@ -1,5 +1,76 @@
 # Changelog
 
+# Latest changes  15 Nov. 2026
+
+# Changed
+- The resection module now offers two methods: **Flat Plane** and **Island**. The two-plane
+  wedge and the curved (Bezier) surface are gone from the method list, from their sliders and
+  from every branch that built them; the freehand line tool (press-drag-release, least-squares
+  plane fit) is removed entirely - button, capture tool, `plane_from_stroke`/`cut_from_stroke`
+  maths and their tests. `MultiPlaneCut` and `BezierCut` stay in `resection_geometry.py`
+  without a UI path: the independent validation suite measures against them, and the plan
+  report still rebuilds cuts recorded in older exported plans.
+- Each method now arms exactly its own tool in the 3D view: *Flat Plane* arms Drag plane,
+  *Island* arms Scissors, and with *None yet* chosen neither button takes the mouse. A tool
+  whose geometry goes away (the method changes under it) hands the mouse back by itself.
+- The "Spline island" method and label are now called **Island** everywhere (combo, accepted-
+  operation labels, plan reports of new cuts).
+- Fixed the Scissors tool never actually taking the mouse: pyvista routes release-event
+  observers to its interactor style and returns no tag from that path, so the tool stored
+  `None`, reported itself inactive, and every start leaked an observer that could never be
+  removed. The release observer is now registered on the style itself, where the tag survives
+  and `stop()` can take it off again.
+
+# Removed
+- `FreehandStrokeTool`, the freehand button and the `stroke_finished` signal chain
+  (viewer_3d → quad_viewer → main_window), `place_stroke` on the tab, and the
+  `plane_from_stroke`/`cut_from_stroke`/`toward_smaller_side` helpers in
+  `src/resection_module/freehand.py`, which is now the island trace module only.
+- The wedge and curved sliders, their `current_cut` branches, and the UI tests built on them.
+
+# Latest changes  14 Nov. 2026
+
+# Added
+- Real mesh clipping of a flat cut (`src/gui/viewer/mesh_clip.py`): the liver surface is divided
+  by the plane into two closed, capped portions - specimen and remnant - drawn separately in 3D,
+  so where they meet the organ is cut along one shared face instead of two voxel staircases that
+  never quite touch. A wedge, an island or a curved patch, and any surface that is not one closed
+  shell, keep the mask-meshed halves they always had.
+- The clipped halves report their own volumes: the 3D status line gives each portion in cm3, the
+  remnant percentage, and the area of the new cut face - measured from the geometry of closed
+  polyhedra, not from the number of triangles drawn on screen.
+- The plane and its editing handles now appear only while the Resection tab is the page being read
+  *and* a cutting surface has actually been chosen. The method list starts on "None yet", the
+  preview button waits for that answer, and leaving the tab hides the plane and gives the mouse
+  back to the camera.
+
+# Changed
+- A preview and a confirmed plan hand the 3D pane the cut itself, so the flat plane the user
+  previewed is the flat plane they see clipped, and confirming a one-cut plan does not replace it
+  with a staircase version of the same decision.
+- The safety-margin overlay on a flat cut is clipped as the slab between the two margin offsets -
+  the same band the shared distance maps carve out of the masks.
+
+# Fixed
+- The liver surface and the drawn cut surface sat half a voxel away from the voxels they were
+  meshed from. Marching cubes reports fractional indices, and every other measurement in the app
+  places a voxel at its centre, index + 0.5, so both builders now add that half. The volumes were
+  already right; where the cut landed relative to the overlay was not.
+- "Drag plane" could never take the mouse in the running app: the VTK plane widget was handed
+  pyvista's interactor *wrapper* (`plotter.iren`) where a raw `vtkRenderWindowInteractor` is
+  required, so `SetInteractor` raised and the slot died before the widget existed. It now gets
+  `plotter.iren.interactor` - the same object the freehand tool already used.
+- The first click of a scissors trace raised inside `add_mesh` (one point is not a line, and the
+  empty mesh it built is not drawable), so the first dot never appeared and the Cut button did not
+  refresh on that click. The click still counts; the drawing waits for the second point.
+- Dragging the plane left the panel's sliders where they were, so what the readouts described was
+  a plane that no longer existed: any slider touched afterwards silently rebuilt the rig's plane
+  from stale angles, undoing the drag. The dragged plane now decomposes back into axis, tilts and
+  position (`tilt_angles` in `src/resection_module/cutting_plane.py`) and the sliders follow it as
+  closely as their whole-degree and whole-millimetre resolution allows, while the exact dragged
+  plane stays the cut until a control is actually moved. A normal no tilt setting can reach leaves
+  the sliders untouched rather than showing a plane the user is not cutting along.
+
 # Latest changes  10 Nov. 2026
 
 # Added

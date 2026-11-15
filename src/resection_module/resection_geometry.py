@@ -1,16 +1,15 @@
 """Advanced cutting surfaces - plan Stage 5.
 
-Three methods beyond the flat plane, and each is still just a :class:`Cut`: the
+Surfaces beyond the flat plane, and each is still just a :class:`Cut`: the
 engine, the volumetry and the viewer need no new branches, because every method
 answers `removes()` and inherits a signed distance to its own surface, which is
 what the safety-margin band and the resectogram read.
 
-* :class:`MultiPlaneCut` - the union of several half-spaces: a wedge, or a
-  two-step resection following two planes.
-* :class:`SplineCut` - a closed spline loop in a plane swept along its normal:
-  the "core this lesion out" island resection.
-* :class:`BezierCut` - the flat plane deformed by a curved surface, so the cut
-  can follow a vessel rather than slice through it.
+The resection tab offers two of them: the flat plane and the
+:class:`SplineCut` island. :class:`MultiPlaneCut` and :class:`BezierCut` stay
+in this module without a UI path because the independent validation suite
+measures against them and the plan report must still rebuild cuts recorded in
+older exported plans.
 """
 from __future__ import annotations
 
@@ -138,7 +137,7 @@ class SplineCut(Cut):
 
     @property
     def label(self) -> str:
-        return "Spline island"
+        return "Island"
 
     def frame(self) -> tuple:
         """Straight down the loop's own plane, so the island opens flat."""

@@ -1,10 +1,9 @@
-"""Freehand strokes: from the mouse to a cutting surface, for both gestures.
+"""Scissors traces: from clicks to an island, measured against what was drawn.
 
-A loop of clicks becomes an island that goes through the organ; a dragged line
-becomes a plane swept along the viewing direction. These tests hold both to
-the same three things: the geometry is the one that was drawn, it is measured in
-patient millimetres whatever the grid looks like, and a gesture that does not
-imply a cut is refused with the reason.
+A loop of clicks becomes an island that goes through the organ. These tests
+hold it to three things: the geometry is the one that was drawn, it is measured
+in patient millimetres whatever the grid looks like, and a gesture that does
+not imply a cut is refused with the reason.
 
 `SplineCut`'s own spline and polygon maths are already tested in
 test_cutting_surfaces.py, so the measurements here are taken from `cut.removes`
@@ -13,21 +12,17 @@ and compared against what was drawn in millimetres.
 import numpy as np
 import pytest
 
-from src.resection_module.cutting_plane import CuttingPlane
 from src.resection_module.freehand import (
     MIN_TRACE_POINTS,
-    cut_from_stroke,
     cut_from_trace,
     deduplicate,
     loop_area_mm2,
-    plane_from_stroke,
     through_liver_sweep,
     view_direction,
 )
 from src.resection_module.geometry import grid_box
 from src.resection_module.resection_geometry import SplineCut
-from src.resection_module.resection_volumetry import volume_cm3
-from synthetic import box_mask, make_volume, rotated_direction
+from synthetic import box_mask, make_volume
 
 SHAPE = (16, 20, 20)                # (Z, Y, X)
 SPACING = (1.0, 1.5, 2.0)           # (X, Y, Z), deliberately not cubes
@@ -258,147 +253,3 @@ def test_the_minimum_is_a_policy_the_caller_can_overrule():
                           (6.7, 6.0, TRACE_Z)], UP, ct, liver_mask, min_area_mm2=1.0)
 
     assert isinstance(cut, SplineCut)
-
-
-# ------------------------------------------------------------- a line, made planar
-def drawn_line(across=11.0, axis="x", span=20.0, points=8, z=TRACE_Z):
-    """A stroke drawn on the capsule, `span` mm long, in patient millimetres.
-
-    The line runs along `axis` while the other horizontal coordinate stays at
-    `across`, so the plane it implies is the one holding that coordinate still.
-    """
-    offsets = np.linspace(0.0, span, points)
-    start = (10.0 - span / 2.0 if axis == "x" else 9.0 - span / 2.0)
-    if axis == "x":
-        return [(start + float(d), across, z) for d in offsets]
-    if axis == "y":
-        return [(across, start + float(d), z) for d in offsets]
-    return [(across, 9.0, z - span / 2.0 + float(d)) for d in offsets]
-
-
-def off_plane_mm(plane, points):
-    """How far the drawn points sit from the plane the fit produced, in mm."""
-    normal = np.asarray(plane.normal, dtype=float)
-    return max(abs(float((np.asarray(p, dtype=float) - np.asarray(plane.point)) @ normal))
-               for p in points)
-
-
-def test_a_drawn_line_becomes_the_plane_that_holds_it():
-    plane = plane_from_stroke(drawn_line(), UP)
-
-    assert isinstance(plane, CuttingPlane)
-    assert off_plane_mm(plane, drawn_line()) == pytest.approx(0.0, abs=1e-9)
-
-
-def test_the_plane_is_the_line_swept_along_the_view():
-    """The rule §7 asks for, stated: the surface contains the viewing direction."""
-    plane = plane_from_stroke(drawn_line(), UP)
-
-    assert float(np.dot(plane.normal_array, np.asarray(UP, dtype=float))) \
-        == pytest.approx(0.0, abs=1e-9)
-
-
-def test_the_fit_finds_the_line_and_not_the_wobble():
-    """A hand shakes; the least-squares fit is the same plane a ruler draws."""
-    rng = np.random.default_rng(7)
-    clean = plane_from_stroke(drawn_line(), UP)
-    jittered = [(x, y + float(rng.uniform(-1.5, 1.5)), z)
-                for x, y, z in drawn_line(points=24, span=60.0)]
-
-    tilted = plane_from_stroke(jittered, view_direction((10.0, 9.0, 44.0), (10.0, 9.0, 24.0)))
-
-    assert abs(float(np.dot(tilted.normal_array, clean.normal_array))) > 0.999
-
-
-def test_the_same_line_cut_same_way_whatever_order_it_was_drawn():
-    forwards = plane_from_stroke(drawn_line(), UP).parameters()
-    backwards = plane_from_stroke(list(reversed(drawn_line())), UP).parameters()
-
-    assert np.allclose(forwards["point_mm"], backwards["point_mm"])
-    assert np.allclose(np.abs(forwards["normal"]), np.abs(backwards["normal"]))
-
-
-def test_a_line_pointed_into_the_liver_is_refused():
-    """Drawn at the camera, the stroke has no length on screen and no cut to imply."""
-    ct, liver_mask = liver()
-
-    with pytest.raises(ValueError, match="not straight into it"):
-        cut_from_stroke(drawn_line(axis="z"), UP, ct, liver_mask)
-
-
-def test_a_line_too_short_to_be_a_cut_is_refused():
-    ct, liver_mask = liver()
-
-    with pytest.raises(ValueError, match="mm long on screen"):
-        cut_from_stroke(drawn_line(span=6.0), UP, ct, liver_mask)
-
-
-def test_a_stroke_that_wanders_is_refused():
-    """A loop belongs to the scissors; swept as a line it would be a coin flip."""
-    ct, liver_mask = liver()
-
-    with pytest.raises(ValueError, match="wanders"):
-        cut_from_stroke(circle(axis="z"), UP, ct, liver_mask)
-
-
-def test_a_stroke_of_two_points_is_refused():
-    ct, liver_mask = liver()
-
-    with pytest.raises(ValueError, match="at least"):
-        cut_from_stroke(drawn_line(points=2), UP, ct, liver_mask)
-
-
-# --------------------------------------------------------------- which side goes
-def test_the_smaller_half_is_the_specimen():
-    ct, liver_mask = liver()
-    centres = patient_centres(ct)
-    liver_voxels = liver_mask > 0
-
-    cut = cut_from_stroke(drawn_line(across=11.0, axis="y"), UP, ct, liver_mask)
-
-    removed = cut.removes(ct, grid_box(SHAPE)) & liver_voxels
-    assert removed.sum() * 2 <= liver_voxels.sum()
-    # A line running along y at x = 11 mm leaves less to the right of it.
-    assert np.all(centres[removed][..., 0] > 11.0)
-
-
-def test_the_other_side_is_the_exact_complement():
-    ct, liver_mask = liver()
-    liver_voxels = liver_mask > 0
-
-    cut = cut_from_stroke(drawn_line(across=11.0, axis="y"), UP, ct, liver_mask)
-    box = grid_box(SHAPE)
-    kept_aside = cut.flipped().removes(ct, box) & liver_voxels
-
-    assert np.count_nonzero(cut.removes(ct, box) & kept_aside) == 0
-    assert (cut.removes(ct, box) | kept_aside) [liver_voxels].all()
-    assert volume_cm3(liver_voxels, SPACING) == pytest.approx(
-        volume_cm3(cut.removes(ct, box) & liver_voxels, SPACING)
-        + volume_cm3(kept_aside, SPACING))
-
-
-# ------------------------------------------------------------ the coordinate rules
-def test_a_line_on_a_rotated_grid_divides_the_patient_space_not_the_array():
-    """Plan §6: spacing, origin and direction all move together or the cut is wrong.
-
-    The expectation here is written from the voxel centres in patient
-    millimetres, independently of the plane maths, so an axis order or direction
-    matrix that drifted cannot agree with itself.
-    """
-    direction = rotated_direction(37.0, "z")
-    ct = make_volume(np.zeros(SHAPE, dtype=np.int16), spacing=SPACING,
-                     origin=ORIGIN, direction=direction)
-    liver_voxels = liver()[1] > 0
-    centres = patient_centres(ct)
-    middle = centres[liver_voxels].mean(axis=0)
-    # A line drawn along patient x across the middle of the organ.
-    stroke = [(middle[0] + d, middle[1], middle[2])
-              for d in (-10.0, -6.0, -2.0, 2.0, 6.0, 10.0)]
-
-    cut = plane_from_stroke(stroke, UP)
-
-    signed = (centres - np.asarray(cut.point)) @ cut.normal_array
-    expected = (signed > 0.0) & liver_voxels
-
-    assert np.array_equal(cut.removes(ct, grid_box(SHAPE)) & liver_voxels, expected)
-    assert expected.any() and (~expected & liver_voxels).any()

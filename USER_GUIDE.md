@@ -79,9 +79,8 @@ headless (`QT_QPA_PLATFORM=offscreen`).
 - Click inside a 2D pane to move the crosshair; the crosshair is synchronised
   across Axial / Sagittal / Coronal, so one click repositions all three.
 - The 3D pane is a normal PyVista/VTK view — rotate, zoom and pan with the mouse —
-  except while a cut tool is armed (§6.3). In *Freehand line* mode the left button
-  draws and the other buttons still move the view; in *Scissors* mode a click that
-  moves the camera is not counted as a trace point.
+  except while a cut tool is armed (§6.3): in *Scissors* mode a click that moves
+  the camera is not counted as a trace point.
 
 ---
 
@@ -205,12 +204,9 @@ when you press *Preview resection*, in a background thread.
 **Cutting surface** group:
 
 - **Method**
-  - *Flat plane* — a single plane.
-  - *Two planes (wedge)* — the plane plus a second one hinged about it
-    (*Second plane hinged by*, 5–80°, default 30°).
-  - *Spline island* — a closed spline loop swept through the organ
+  - *Flat Plane* — a single plane across the organ.
+  - *Island* — a closed loop swept through the organ
     (*Island radius* 2–60 mm, default 15; *Island depth* 2–80 mm, default 20).
-  - *Curved surface* — the plane deformed by a patch (*Surface bulge* −30…30 mm, default 10).
 - **Orientation** — Axial / Coronal / Sagittal, i.e. the plane's starting normal;
   **Centre on crosshair** moves the pivot point to wherever the 2D crosshair sits.
 - **Position along normal** (mm) — range is limited to what can still touch the liver
@@ -219,7 +215,7 @@ when you press *Preview resection*, in a background thread.
   starting surface.
 - **Safety margin** (0–20 mm, step 0.5). `0` means don't measure a margin at all.
 - Buttons: **Preview resection**, **Confirm plan**, **Cancel**, and
-  **Take the other side** (only for a flat plane — an island or a wedge has no
+  **Take the other side** (only for a flat plane — an island has no
   "other side").
 
 Only the sliders that describe the current method stay visible.
@@ -252,16 +248,14 @@ sliders for one cut; the panel then shows the parameters it actually used.
 | --- | --- | --- |
 | **Drag plane** | grab the widget, slide and tilt it, release | the plane is live while dragging; halves and numbers recompute on release |
 | **Scissors** | click points around the region on the liver capsule, then press **Cut** (**Clear** redraws the loop) | the clicks become a closed spline swept through the organ along your viewing direction |
-| **Freehand line** | press-drag-release a *line* across the liver, then release | the stroke is fitted by least squares into a plane and swept along the viewing direction; on release the halves follow |
 
-The freehand tools refuse bad input rather than guessing, and print the reason in the
-tab: a trace needs ≥3 distinct clicks (within 2 mm counts as one) and must enclose a
-real area; a stroke must be ≥10 mm on screen and must not wander so much that it is
-really an outline.
+The scissors refuse bad input rather than guessing, and print the reason in the
+tab: a trace needs ≥3 distinct clicks (within 2 mm counts as one) and must
+enclose a real area.
 
-A drawn line says *where* to cut, not *which half comes away* — the app takes the
-smaller side, because a hand drawn across an organ asks for a specimen, not the organ.
-**Take the other side** is the last word when that guess is wrong.
+The armed tool follows the method: choosing *Flat Plane* arms **Drag plane**,
+choosing *Island* arms **Scissors**, and with *None yet* in the method box
+neither button is armed.
 
 A surface placed in 3D cannot be written back into three tilts and a radius, so the
 sliders hide it. Moving any control hands the description back to the panel.

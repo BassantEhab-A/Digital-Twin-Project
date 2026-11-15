@@ -6,6 +6,7 @@ from src.resection_module.cutting_plane import CuttingPlane
 from src.resection_module.distance_maps import CHANNEL_PARENCHYMA
 from src.resection_module.geometry import with_voxel_data
 from src.resection_module.resection_engine import ResectionEngine
+from src.resection_module.resection_geometry import SplineCut
 from synthetic import box_mask, make_volume
 
 SHAPE = (14, 16, 16)
@@ -131,6 +132,58 @@ def test_confirm_and_cancel_track_the_committed_plan():
 
     engine.cancel()
     assert engine.confirmed_result is None
+
+
+def test_confirming_commits_the_geometry_the_preview_measured():
+    """The accepted plan is the preview the user agreed to, not a re-derivation.
+
+    `accepted_state` rebuilds the cumulative masks from the history, so if it
+    disagreed with the preview's partition the user would confirm one cut and
+    see another.
+    """
+    ct, masks = case()
+    engine = ResectionEngine(ct, masks)
+    preview = engine.plan(plane_through_centre(engine))
+
+    engine.confirm(preview)
+    state = engine.accepted_state()
+
+    assert state is not None
+    assert np.array_equal(state.resected.voxel_data > 0,
+                          preview.resected.voxel_data > 0)
+    assert np.array_equal(state.remaining.voxel_data > 0,
+                          preview.remaining.voxel_data > 0)
+    assert state.resected_voxels == preview.resected_voxels
+    assert state.remaining_voxels == preview.remaining_voxels
+
+
+@pytest.mark.parametrize("cut_kind", ["plane", "spline"])
+def test_every_cut_kind_partitions_the_liver_the_pipeline_will_show(cut_kind):
+    """Each method's Cut reaches the same partition and is measured (Phase 5 #7).
+
+    The methods differ in geometry only: once the Cut exists, the engine's
+    preview and confirm pipeline treats them alike, and every one of them must
+    divide the liver exactly - no silent substitution with a flat plane.
+    """
+    ct, masks = case()
+    engine = ResectionEngine(ct, masks)
+    plane = plane_through_centre(engine)
+    if cut_kind == "plane":
+        cut = plane
+    else:
+        centre = np.asarray(plane.point, dtype=float)
+        cut = SplineCut(
+            normal=plane.normal_array,
+            control_points=tuple(
+                centre + 4.0 * np.asarray(radius, dtype=float) for radius in
+                ((1, 0, 0), (0, 1, 0), (-1, 0, 0), (0, -1, 0))),
+            sweep_mm=30.0)
+
+    result = engine.plan(cut)
+
+    liver_voxels = int(np.count_nonzero(engine.liver_mask.voxel_data))
+    assert result.resected_voxels + result.remaining_voxels == liver_voxels
+    assert result.partition_problems(engine.liver_mask.voxel_data) == []
 
 
 # ------------------------------------------------------------------ distance maps

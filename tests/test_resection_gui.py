@@ -16,18 +16,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QThread                        # noqa: E402
 from PySide6.QtWidgets import QApplication                # noqa: E402
 
-from src.gui.tabs.resection_tab import ResectionTab       # noqa: E402
+from src.gui.tabs.resection_tab import ResectionTab, TILT_AXES  # noqa: E402
 from src.resection_module.cutting_plane import (          # noqa: E402
     AXIS_NORMALS,
     CuttingPlane,
+    tilt_angles,
 )
 from src.resection_module.geometry import with_voxel_data  # noqa: E402
 from src.resection_module.resection_engine import ResectionEngine  # noqa: E402
-from src.resection_module.resection_geometry import (     # noqa: E402
-    BezierCut,
-    MultiPlaneCut,
-    SplineCut,
-)
+from src.resection_module.resection_geometry import SplineCut  # noqa: E402
 from src.resection_module.resection_runner import ResectionWorker  # noqa: E402
 from synthetic import box_mask, make_volume               # noqa: E402
 
@@ -207,11 +204,29 @@ def test_nothing_can_be_exported_while_a_preview_is_running(tab, engine):
     assert not tab.export_button.isEnabled()
 
 
-# ------------------------------------------------------- the four surfaces
+# -------------------------------------------------------- the two surfaces
 def select_method(tab, key):
     index = tab.method_combo.findData(key)
     tab.method_combo.setCurrentIndex(index)
     return index
+
+
+def test_the_selector_offers_only_flat_plane_and_island(tab):
+    """Phase 7 #1: the wedge and the curved surface are gone from the combo."""
+    items = [(tab.method_combo.itemData(i), tab.method_combo.itemText(i))
+             for i in range(1, tab.method_combo.count())]   # 0 is "None yet"
+
+    assert items == [("plane", "Flat Plane"), ("spline", "Island")]
+
+
+def test_the_tab_has_no_trace_of_the_removed_methods(tab):
+    """Phase 7 #12: no slider, branch or handler of a removed method survives."""
+    assert "multi_plane" not in tab.method_sliders
+    assert "bezier" not in tab.method_sliders
+    assert not hasattr(tab, "place_stroke")
+    for i in range(tab.method_combo.count()):
+        text = tab.method_combo.itemText(i).lower()
+        assert "wedge" not in text and "curved" not in text
 
 
 def test_the_plane_method_places_just_the_plane(tab):
@@ -220,20 +235,6 @@ def test_the_plane_method_places_just_the_plane(tab):
 
     assert isinstance(cut, CuttingPlane)
     assert cut == tab.current_plane()
-
-
-def test_the_wedge_hinges_a_second_plane_on_the_first(tab):
-    select_method(tab, "multi_plane")
-    tab.method_sliders["multi_plane"].slider.setValue(40)
-
-    cut = tab.current_cut()
-
-    assert isinstance(cut, MultiPlaneCut)
-    assert len(cut.planes) == 2
-    base, hinged = cut.planes
-    assert np.allclose(np.asarray(base.normal) @ np.asarray(hinged.normal),
-                       np.cos(np.deg2rad(40.0)), atol=1e-4)
-    assert np.allclose(hinged.point, base.point)      # they share the pivot
 
 
 def test_the_island_reads_radius_and_depth_from_its_sliders(tab):
@@ -251,27 +252,14 @@ def test_the_island_reads_radius_and_depth_from_its_sliders(tab):
     assert np.allclose(radius, 9.0, atol=1e-6)        # ellipse(radius) control net
 
 
-def test_the_curved_method_deforms_the_plane(tab):
-    select_method(tab, "bezier")
-    tab.method_sliders["bezier"].slider.setValue(-8)
-
-    cut = tab.current_cut()
-
-    assert isinstance(cut, BezierCut)
-    assert cut.bulge_mm == -8
-    assert cut.plane == tab.current_plane()
-
-
 def test_only_the_current_method_shows_its_parameters(tab):
     # isHidden(), not isVisible(): the tab itself is never shown in a test, and
     # a widget inside a hidden parent reports invisible whatever its own state.
     select_method(tab, "spline")
     assert not tab.depth_slider.isHidden()
-    assert tab.method_sliders["bezier"].isHidden()
 
     select_method(tab, "plane")
     assert tab.depth_slider.isHidden()
-    assert tab.method_sliders["multi_plane"].isHidden()
 
 
 def test_switching_method_emits_the_new_surface(tab):
@@ -401,12 +389,85 @@ def test_a_dragged_plane_follows_the_mouse_without_recomputing(tab):
 
 def test_moving_a_slider_takes_the_description_back(tab):
     tab.place_plane((3.0, 2.0, 11.0), (0.6, 0.0, 0.8))
+    dragged = tab.current_cut()
 
     tab.position_slider.slider.setValue(tab.position_slider.value + 2)
 
-    # A free drag points nowhere an anatomical axis and three tilts can reach,
-    # so the tilted normal only survives until the panel speaks again.
-    assert np.allclose(tab.current_cut().normal, AXIS_NORMALS["axial"])
+    # The sliders followed the drag to within their own resolution, so the
+    # panel takes over from at most half a unit away - not from the default.
+    taken = tab.current_cut()
+    assert taken is not dragged
+    assert (float(taken.normal_array @ dragged.normal_array)
+            > np.cos(np.deg2rad(1.0)))
+
+
+def test_a_dragged_plane_moves_the_sliders_with_it(tab):
+    centre = np.asarray(tab.centre_mm)
+    point, normal = np.asarray([3.0, 2.0, 11.0]), np.asarray([0.6, 0.0, 0.8])
+    unit_normal = normal / np.linalg.norm(normal)
+
+    tab.place_plane(tuple(point), tuple(normal))
+
+    # The panel's controls describe the same plane, to their own resolution:
+    # whole degrees and millimetres are what a QSlider can hold.
+    assert tab.axis_combo.currentData() == "axial"
+    rig = tab.current_plane()
+    assert (float(rig.normal_array @ unit_normal)
+            > np.cos(np.deg2rad(1.0)))
+    assert tab.position_slider.value == pytest.approx(
+        float((point - centre) @ unit_normal), abs=1.0)
+
+
+def test_a_rotated_drag_decomposes_into_tilts(tab):
+    normal = np.asarray([0.2, -0.5, 0.84])
+
+    tab.place_plane((2.0, 1.0, 9.0), tuple(normal))
+
+    rig = tab.current_plane()
+    assert (float(rig.normal_array @ (normal / np.linalg.norm(normal)))
+            > np.cos(np.deg2rad(1.0)))
+    # Rotating is the widget's own gesture: the tilts carry the new normal, and
+    # the position carries where along it the plane was left.
+    offset = float((np.asarray([2.0, 1.0, 9.0]) - np.asarray(tab.centre_mm))
+                   @ (normal / np.linalg.norm(normal)))
+    assert tab.position_slider.value == pytest.approx(offset, abs=1.0)
+
+
+def test_a_normal_beyond_every_axis_leaves_the_sliders_honest(tab):
+    before = (tab.axis_combo.currentData(),
+              {name: s.value for name, s in tab.tilt_sliders.items()},
+              tab.position_slider.value)
+
+    # Leaning away from all three anatomical axes at once is past the rig's
+    # reach: the sliders keep their values rather than showing another plane.
+    tab.place_plane((3.0, 2.0, 11.0), (-1.0, -1.0, -1.0))
+
+    after = (tab.axis_combo.currentData(),
+             {name: s.value for name, s in tab.tilt_sliders.items()},
+             tab.position_slider.value)
+    assert before == after
+    assert np.allclose(tab.current_cut().normal,
+                       np.asarray([-1.0, -1.0, -1.0]) / np.sqrt(3.0))
+
+
+def test_tilt_angles_rebuild_the_normals_the_rig_can_reach():
+    normals = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, -1),
+               (1, 1, 1), (0.6, 0, 0.8), (0.2, -0.5, 0.84),
+               (0.7, 0.7, 0), (0, -0.9, 0.1)]
+    for normal in normals:
+        axis, angles = tilt_angles(normal)
+        expected = np.asarray(normal, dtype=float) / np.linalg.norm(normal)
+        plane = CuttingPlane(point=(0.0, 0.0, 0.0), normal=AXIS_NORMALS[axis])
+        for name, value in angles.items():
+            if value:
+                plane = plane.rotated(TILT_AXES[name], value)
+        assert float(plane.normal_array @ expected) \
+            == pytest.approx(1.0, abs=1e-9), (normal, axis, angles)
+
+
+def test_tilt_angles_refuse_a_normal_no_tilt_can_reach():
+    with pytest.raises(ValueError):
+        tilt_angles((-1.0, -1.0, -1.0))
 
 
 def test_a_traced_loop_becomes_an_island(tab):
@@ -473,42 +534,9 @@ def test_the_dragged_plane_is_what_the_preview_uses(qapp, engine, tab):
         result.measurements["total_liver_cm3"] / 2, rel=0.1)
 
 
-# ------------------------------------------- a line dragged on the surface
-def drawn_line(x_low=2.0, x_high=14.0, y=7.0, z=20.0, points=7):
-    """Press-drag-release across the liver, sampled along the way, in patient mm.
-
-    It overhangs the organ in X on purpose, as a hand-drawn line on screen does:
-    the fit reads the direction, and the maths only needs to see the line.
-    """
-    xs = np.linspace(x_low, x_high, points)
-    return [(float(x), y, z) for x in xs]
-
-
-def test_a_dragged_line_becomes_a_plane(tab):
-    emitted = []
-    tab.cut_changed.connect(emitted.append)
-
-    assert tab.place_stroke(drawn_line(), (0.0, 0.0, 1.0)) is True
-
-    placed = tab.current_cut()
-    assert isinstance(placed, CuttingPlane)
-    assert np.allclose(placed.point, (8.0, 7.0, 20.0))    # where the line was drawn
-    assert np.allclose(placed.normal, (0.0, -1.0, 0.0))   # the line, swept by the view
-    assert len(emitted) == 1
-    assert tab.current_method == "plane"
-
-
-def test_a_drawn_line_takes_the_smaller_half(tab, engine):
-    """A hand across an organ asks for a specimen, not for the organ itself."""
-    tab.place_stroke(drawn_line(), (0.0, 0.0, 1.0))
-
-    result = engine.plan(tab.current_cut())
-
-    assert result.measurements["resected_cm3"] < result.measurements["remaining_cm3"]
-
-
 def test_taking_the_other_side_swaps_the_specimen(tab, engine):
-    tab.place_stroke(drawn_line(), (0.0, 0.0, 1.0))
+    """A plane has two sides and the geometry does not choose; flip is the last word."""
+    tab.place_plane(tuple(engine.liver_centre_mm), (0.0, 1.0, 0.0))
     requested = []
     tab.preview_requested.connect(lambda: requested.append(True))
     first = engine.plan(tab.current_cut())
@@ -524,67 +552,13 @@ def test_taking_the_other_side_swaps_the_specimen(tab, engine):
         "resected_cm3"] == pytest.approx(first.measurements["total_liver_cm3"])
 
 
-def test_a_drawn_line_shows_the_parameters_of_the_surface_it_made(tab):
-    """A line is a plane, so the island's radius has nothing left to describe."""
-    select_method(tab, "spline")
-    assert not tab.method_sliders["spline"].isHidden()
-
-    tab.place_stroke(drawn_line(), (0.0, 0.0, 1.0))
-
-    assert isinstance(tab.current_cut(), CuttingPlane)
-    assert tab.method_sliders["spline"].isHidden()
-    assert tab.depth_slider.isHidden()
-
-    select_method(tab, "spline")          # back to the panel describing the cut
-    assert not tab.method_sliders["spline"].isHidden()
-
-
-def test_a_line_too_short_on_screen_is_refused(tab):
-    """Straight down the barrel: the stroke's extent is a point, so no plane fits it."""
-    before = tab.current_cut()
-    straight_in = [(8.0, 7.0, z) for z in (14.0, 18.0, 22.0, 26.0)]
-
-    assert tab.place_stroke(straight_in, (0.0, 0.0, 1.0)) is False
-
-    assert tab.current_cut() == before
-    assert "not straight into it" in tab.summary_label.text()
-
-
-def test_a_line_that_wanders_is_read_as_an_area(tab):
-    """A circle is a region, and a region is the scissors gesture, not this one."""
-    angles = np.linspace(0.0, 2 * np.pi, 12, endpoint=False)
-    circle = [(8.0 + 8 * float(np.cos(a)), 7.0 + 8 * float(np.sin(a)), 20.0)
-              for a in angles]
-
-    assert tab.place_stroke(circle, (0.0, 0.0, 1.0)) is False
-
-    assert "wanders" in tab.summary_label.text()
-    assert "scissors" in tab.summary_label.text()
-
-
-def test_the_line_is_measured_against_the_tissue_the_plan_left(tab, engine):
-    """The second cut divides what the first left, which is what makes it second."""
-    tab.place_stroke(drawn_line(), (0.0, 0.0, 1.0))
-    first = engine.plan(tab.current_cut())
-    engine.confirm(first)
-
-    assert np.array_equal(tab.liver_to_divide, engine.history.remaining_mask())
-
-    second = engine.plan(tab.current_cut())
-
-    assert second.measurements["total_liver_cm3"] == pytest.approx(
-        first.measurements["remaining_cm3"])
-    assert second.measurements["original_liver_cm3"] == pytest.approx(
-        first.measurements["total_liver_cm3"])
-
-
 # -------------------------------------------------- the accepted operations
 def test_the_history_buttons_answer_the_plan(tab, engine):
     assert not tab.undo_button.isEnabled()
     assert not tab.redo_button.isEnabled()
     assert "Nothing confirmed yet" in tab.operations_label.text()
 
-    tab.place_stroke(drawn_line(), (0.0, 0.0, 1.0))
+    tab.place_plane(tuple(engine.liver_centre_mm), (0.0, 1.0, 0.0))
     engine.confirm(engine.plan(tab.current_cut()))
     tab.show_plan(engine.accepted_state())
 
@@ -600,9 +574,25 @@ def test_the_history_buttons_answer_the_plan(tab, engine):
     assert tab.redo_button.isEnabled()
 
 
+def test_the_history_answers_an_island_plan_too(tab, engine):
+    """Phase 7 #10: undo and redo are the same machinery for every method."""
+    tab.place_island(traced_loop(), (0, 0, 1))
+    engine.confirm(engine.plan(tab.current_cut()))
+    tab.show_plan(engine.accepted_state())
+
+    assert tab.undo_button.isEnabled()
+    assert tab.operations_label.text() == "1 operation accepted: Island"
+
+    engine.undo()
+    tab.show_plan(engine.accepted_state())
+
+    assert not tab.undo_button.isEnabled()
+    assert tab.redo_button.isEnabled()
+
+
 def test_clicking_the_history_buttons_asks_once(tab, engine):
     """The buttons only ask; MainWindow moves the engine and shows the result."""
-    tab.place_stroke(drawn_line(), (0.0, 0.0, 1.0))
+    tab.place_plane(tuple(engine.liver_centre_mm), (0.0, 1.0, 0.0))
     engine.confirm(engine.plan(tab.current_cut()))
     tab.show_plan(engine.accepted_state())
     undone, redone = [], []
@@ -625,7 +615,7 @@ def test_cancelling_a_preview_does_not_lose_the_operations(tab, engine):
     about the plan, and the operations line keeps saying it even while the
     summary has gone back to empty.
     """
-    tab.place_stroke(drawn_line(), (0.0, 0.0, 1.0))
+    tab.place_plane(tuple(engine.liver_centre_mm), (0.0, 1.0, 0.0))
     engine.confirm(engine.plan(tab.current_cut()))
     tab.show_plan(engine.accepted_state())
 
@@ -641,7 +631,7 @@ def test_resetting_the_plan_is_a_separate_question(tab, engine):
     """§8.2: Cancel discards a preview; Reset plan empties the accepted plan."""
     assert not tab.reset_button.isEnabled()     # an empty plan has nothing to reset
 
-    tab.place_stroke(drawn_line(), (0.0, 0.0, 1.0))
+    tab.place_plane(tuple(engine.liver_centre_mm), (0.0, 1.0, 0.0))
     engine.confirm(engine.plan(tab.current_cut()))
     tab.show_plan(engine.accepted_state())
     asked = []
@@ -659,10 +649,9 @@ def test_resetting_the_plan_is_a_separate_question(tab, engine):
 
 def test_every_preview_states_the_plan_it_sits_on(tab, engine):
     """§8.2: one cut's numbers and the whole plan's are different questions."""
-    tab.place_stroke(drawn_line(), (0.0, 0.0, 1.0))
+    tab.place_plane(tuple(engine.liver_centre_mm), (0.0, 1.0, 0.0))
     engine.confirm(engine.plan(tab.current_cut()))
-    along_the_other_axis = [(8.0, float(y), 20.0) for y in np.linspace(1.0, 15.0, 7)]
-    tab.place_stroke(along_the_other_axis, (0.0, 0.0, 1.0))
+    tab.place_plane(tuple(engine.liver_centre_mm), (1.0, 0.0, 0.0))
 
     tab.show_preview(engine.plan(tab.current_cut()))
 
@@ -673,7 +662,7 @@ def test_every_preview_states_the_plan_it_sits_on(tab, engine):
 
 
 # ------------------------------------------------------- the 3D pane's geometry
-@pytest.mark.parametrize("method", ["plane", "multi_plane", "spline", "bezier"])
+@pytest.mark.parametrize("method", ["plane", "spline"])
 def test_every_method_draws_its_surface_on_the_liver(qapp, engine, tab, method):
     """The pane is handed a mesh for every method, and it is a mesh at the liver.
 
@@ -720,22 +709,6 @@ def test_a_trace_of_one_click_is_nothing_to_draw():
     assert viewer_3d.build_trace_mesh([(0.0, 0.0, 0.0), (4.0, 0.0, 0.0)]).n_lines == 1
 
 
-def test_a_dragged_line_draws_itself_without_closing():
-    """Freehand is still under the button: joining the ends would promise a loop.
-
-    The scissors close their trace because the release means "this region"; a
-    line being dragged has no such meaning yet, so the last point stays loose.
-    """
-    viewer_3d = pytest.importorskip("src.gui.viewer.viewer_3d")
-    points = [(2.0 + i, 7.0, 20.0) for i in range(6)]
-
-    stroke = viewer_3d.build_trace_mesh(points, close=False)
-
-    assert stroke.n_points == len(points)
-    assert stroke.n_lines == len(points) - 1
-    assert stroke.n_faces == 0
-
-
 def test_cut_plane_mesh_lies_on_the_classified_plane(qapp):
     """What the user sees must be what the voxel maths used (plan §9)."""
     viewer_3d = pytest.importorskip("src.gui.viewer.viewer_3d")
@@ -749,6 +722,25 @@ def test_cut_plane_mesh_lies_on_the_classified_plane(qapp):
     assert mesh.n_cells == 1
     # ...and it has to be big enough to be seen crossing the liver
     assert np.linalg.norm(mesh.points.max(axis=0) - mesh.points.min(axis=0)) > 120.0
+
+
+def test_the_drawn_level_set_surface_lies_on_the_plane_that_cut_it(qapp):
+    """The island is drawn from a distance map, so the same half-voxel frame the
+    map measures at has to be the frame it is drawn at - otherwise the surface
+    the user sees is not the surface being cut.
+    """
+    cut_surface = pytest.importorskip("src.gui.viewer.cut_surface")
+
+    volume = make_volume(np.zeros((24, 40, 40), dtype=np.int16), spacing=(2.0, 1.0, 1.0))
+    mask = box_mask((24, 40, 40), 4, 19, 8, 31, 6, 33)
+    plane = CuttingPlane(point=volume.voxel_to_patient((34.0, 18.0, 10.5)),
+                         normal=(0, 0, 1))
+
+    mesh = cut_surface.build_level_set_surface(plane, volume, mask, samples=16)
+    distance = np.asarray(mesh.points)[:, 2] - plane.point[2]
+
+    # Half a coarse cell is millimetres wide; the residual is float32 noise.
+    assert np.abs(distance).max() < 1e-4
 
 
 def test_mask_bounds_follow_the_direction_matrix(qapp):
@@ -848,13 +840,13 @@ def test_only_the_visible_structures_are_drawn(qapp, engine):
 
 
 # ------------------------------------------------ what the mouse leaves behind
-@pytest.mark.parametrize("method", ["multi_plane", "spline", "bezier"])
+@pytest.mark.parametrize("method", ["plane", "spline"])
 def test_a_dragged_plane_keeps_the_method_the_user_selected(qapp, engine, tab, method):
     """The 3D mouse places a plane, and a plane is not a reason to change the cut.
 
     Before, grabbing a surface in the pane wrote the method back to "flat plane":
-    a wedge or an island the user had chosen was replaced by whatever the drag
-    was, so the second gesture after selecting a method undid the first.
+    an island the user had chosen was replaced by whatever the drag was, so the
+    second gesture after selecting a method undid the first.
     """
     select_method(tab, method)
     point, normal = (3.0, 2.0, 11.0), (0.6, 0.0, 0.8)
@@ -862,23 +854,22 @@ def test_a_dragged_plane_keeps_the_method_the_user_selected(qapp, engine, tab, m
     tab.place_plane(point, normal)
 
     cut = tab.current_cut()
-    assert isinstance(cut, {"multi_plane": MultiPlaneCut, "spline": SplineCut,
-                            "bezier": BezierCut}[method])
+    assert isinstance(cut, {"plane": CuttingPlane, "spline": SplineCut}[method])
     assert tab.current_method == method
     assert np.allclose(cut.frame()[1], normal / np.linalg.norm(normal))
 
 
 def test_shaping_the_surface_does_not_lose_the_dragged_plane(tab):
-    """A radius or a bulge says nothing about where the plane sits (see above)."""
-    select_method(tab, "bezier")
+    """A radius or a depth says nothing about where the plane sits (see above)."""
+    select_method(tab, "spline")
     point, normal = (3.0, 2.0, 11.0), (0.6, 0.0, 0.8)
     tab.place_plane(point, normal)
 
-    tab.method_sliders["bezier"].slider.setValue(-12)
+    tab.method_sliders["spline"].slider.setValue(20)
 
-    bulged = tab.current_cut()
-    assert np.allclose(bulged.frame()[0], point)
-    assert np.allclose(bulged.frame()[1], normal / np.linalg.norm(normal))
+    island = tab.current_cut()
+    assert np.allclose(island.frame()[0], point)
+    assert np.allclose(island.frame()[1], normal / np.linalg.norm(normal))
 
 
 def test_a_flipped_dragged_plane_survives_a_change_of_method(tab):
@@ -888,9 +879,9 @@ def test_a_flipped_dragged_plane_survives_a_change_of_method(tab):
     tab.place_plane(point, normal)
 
     tab.flip_side()
-    select_method(tab, "bezier")
+    select_method(tab, "spline")
 
-    assert isinstance(tab.current_cut(), BezierCut)
+    assert isinstance(tab.current_cut(), SplineCut)
     assert np.allclose(tab.current_cut().frame()[1],
                        -np.asarray(normal) / np.linalg.norm(normal))
 
@@ -902,9 +893,9 @@ def test_a_surface_that_misses_the_liver_has_nothing_to_draw(qapp, engine, tab):
     points has to be reported as "nothing to show", not as an exception.
     """
     cut_surface = pytest.importorskip("src.gui.viewer.cut_surface")
-    select_method(tab, "bezier")
+    select_method(tab, "spline")
 
-    # The organ of this case spans z 11-29 mm, so this plane cannot touch it.
+    # The organ of this case spans z 11-29 mm, so this island cannot touch it.
     tab.place_plane((0.0, 0.0, 1e4), (0.0, 0.0, 1.0))
 
     assert cut_surface.build_cut_surface(tab.current_cut(), engine.ct_volume,
@@ -957,3 +948,188 @@ def test_the_export_prefers_the_preview_and_falls_back_to_the_plan(engine):
     assert written.confirmed
     assert written.cut_label == engine.accepted_state().cut_label
     assert plan_to_export(None, None) is None
+
+
+# -------------------------------------- the plane is the Resection tab's to ask for
+def test_a_new_case_has_not_been_asked_for_a_surface(tab):
+    """§2A: a segmented liver is not yet a liver being cut.
+
+    The tab used to answer `set_case` by describing a plane, and the window drew
+    it, so the plane appeared across the organ while the user was still looking
+    at the segmentation. Asking for a cut is now something the user does.
+    """
+    assert not tab.method_selected
+    assert not tab.preview_button.isEnabled()
+    assert not tab.hint_label.isHidden()
+    assert "flat plane" in tab.hint_label.text().lower()
+    assert "island" in tab.hint_label.text().lower()
+
+
+def test_the_maths_do_not_wait_for_that_answer(tab, engine):
+    """What is *chosen* only decides what is *drawn*: the cut is still describable."""
+    assert isinstance(tab.current_cut(), CuttingPlane)
+    assert tab.current_cut() == tab.current_plane()
+
+
+def test_choosing_a_method_asks_for_the_plane(tab):
+    select_method(tab, "plane")
+
+    assert tab.method_selected
+    assert tab.preview_button.isEnabled()
+    assert tab.hint_label.isHidden()
+
+
+def test_choosing_no_method_takes_the_ask_back(tab):
+    select_method(tab, "spline")
+    tab.method_combo.setCurrentIndex(0)
+
+    assert not tab.method_selected
+    assert not tab.preview_button.isEnabled()
+
+
+@pytest.mark.parametrize("ask", [
+    lambda tab: tab.position_slider.slider.setValue(3),
+    lambda tab: tab.tilt_sliders["X"].slider.setValue(15),
+    lambda tab: tab.axis_combo.setCurrentIndex(1),
+    lambda tab: tab.place_plane((1.0, 2.0, 3.0), (0.0, 0.0, 1.0)),
+    lambda tab: tab.set_centre((1.0, 2.0, 3.0)),
+    pytest.param(lambda tab: tab.place_island(traced_loop(), (0, 0, 1)),
+                 id="island traced in 3D"),
+])
+def test_moving_a_control_asks_for_the_plane_too(tab, ask):
+    """A slider pulled, an orientation picked, a plane dropped in 3D, a loop
+    drawn on the capsule: any of them is the user saying which surface they
+    mean, whether or not the combo moved."""
+    ask(tab)
+
+    assert tab.method_selected
+    assert tab.preview_button.isEnabled()
+
+
+def test_a_new_liver_is_asked_again(tab, engine):
+    select_method(tab, "plane")
+
+    tab.set_case(engine)
+
+    assert not tab.method_selected
+
+
+class SceneLog:
+    """The window's calls about the plane and the tools, recorded instead of rendered."""
+
+    def __init__(self):
+        self.surfaces = []
+        self.tools = []
+        self.methods = []
+        self.cleared = 0
+
+    def show_cut_surface(self, surface):
+        self.surfaces.append(surface)
+
+    def set_cut_tools_available(self, available):
+        self.tools.append(bool(available))
+
+    def set_method(self, method):
+        self.methods.append(method)
+
+    def clear_resection(self):
+        self.cleared += 1
+
+
+def planning_window(qapp, engine):
+    """The window's planning wiring without the render window it would build."""
+    from PySide6.QtWidgets import QTabWidget, QWidget
+    from src.gui.main_window import MainWindow
+
+    # `__new__` skips _build_ui: no VTK window, no GPU, the same methods.
+    window = MainWindow.__new__(MainWindow)
+    window.tabs = QTabWidget()
+    for label in ("Data", "Segmentation", "Resection"):
+        window.tabs.addTab(QWidget(), label)
+    window._resection_page = window.tabs.count() - 1
+    window.resection_tab = ResectionTab()
+    window.resection_engine = engine
+    window.resection_preview = None
+    window.viewer = SceneLog()
+    window._surface_mesh = lambda cut: f"mesh of {cut.label}"
+    window.tabs.currentChanged.connect(window._on_tab_changed)
+    window.resection_tab.cut_changed.connect(window.show_cutting_surface)
+    window.resection_tab.set_case(engine)
+    return window
+
+
+def test_the_plane_is_not_drawn_while_another_tab_is_being_read(qapp, engine):
+    window = planning_window(qapp, engine)
+    select_method(window.resection_tab, "plane")
+
+    window.show_cutting_surface(window.resection_tab.current_cut())
+
+    assert window.viewer.surfaces, "the scene was asked about the plane"
+    assert all(surface is None for surface in window.viewer.surfaces)
+
+
+def test_opening_the_resection_tab_draws_it_and_off_again_removes_it(qapp, engine):
+    window = planning_window(qapp, engine)
+    select_method(window.resection_tab, "plane")
+    window.tabs.setCurrentIndex(window._resection_page)
+
+    assert window.viewer.surfaces[-1] == "mesh of Flat plane"
+    assert window.viewer.tools[-1] is True
+
+    window.tabs.setCurrentIndex(1)
+
+    assert window.viewer.surfaces[-1] is None
+    assert window.viewer.tools[-1] is False
+
+
+def test_a_method_chosen_on_the_tab_shows_the_plane_at_once(qapp, engine):
+    window = planning_window(qapp, engine)
+    window.tabs.setCurrentIndex(window._resection_page)
+    assert window.viewer.surfaces[-1] is None      # nothing asked for yet
+
+    select_method(window.resection_tab, "plane")
+
+    assert window.viewer.surfaces[-1] == "mesh of Flat plane"
+
+
+def test_a_return_to_the_tab_shows_the_plane_the_controls_now_describe(qapp, engine):
+    """The answer is drawn from the tab, not remembered from the last emission."""
+    window = planning_window(qapp, engine)
+    select_method(window.resection_tab, "spline")
+    window.tabs.setCurrentIndex(window._resection_page)
+
+    window.tabs.setCurrentIndex(0)
+    window.tabs.setCurrentIndex(window._resection_page)
+
+    assert window.viewer.surfaces[-1] == "mesh of Island"
+
+
+def test_leaving_the_tab_leaves_the_halves_and_the_segmentation_alone(qapp, engine):
+    window = planning_window(qapp, engine)
+    select_method(window.resection_tab, "plane")
+    window.tabs.setCurrentIndex(window._resection_page)
+    clears = window.viewer.cleared      # a moved cut does replace the halves: earlier
+
+    window.tabs.setCurrentIndex(1)
+
+    assert window.viewer.cleared == clears, "only the plane is the tab's to hide"
+
+
+def test_the_method_arms_only_its_tool_in_the_scene(qapp, engine):
+    """Phase 3: the scene is told which method is live, whatever the fallback.
+
+    The viewer gates its two tools by this answer - Drag plane for `plane`,
+    Scissors for `spline`, neither while nothing is chosen - so it has to hear
+    the combo's own data, not `current_method`, which would invent "plane".
+    """
+    window = planning_window(qapp, engine)
+    window.tabs.setCurrentIndex(window._resection_page)
+
+    select_method(window.resection_tab, "plane")
+    assert window.viewer.methods[-1] == "plane"
+
+    select_method(window.resection_tab, "spline")
+    assert window.viewer.methods[-1] == "spline"
+
+    window.resection_tab.method_combo.setCurrentIndex(0)    # "None yet"
+    assert window.viewer.methods[-1] is None
