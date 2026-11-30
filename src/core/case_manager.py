@@ -85,6 +85,18 @@ class CaseManager: # The source may be either a NIfTI volume or a DICOM folder.
         return self.get_results_directory() / mask_filename(key)
  
 
+    def get_mesh_directory(self):
+        """results/<case>/meshes/ - surface meshes and their validation reports."""
+        mesh_dir = self.get_results_directory() / "meshes"
+        mesh_dir.mkdir(parents=True, exist_ok=True)
+        return mesh_dir
+
+    def get_mesh_path(self, key, extension=".vtp"):
+        """Path of one structure's mesh, e.g. results/<case>/meshes/liver.vtp."""
+        if key not in STRUCTURE_BY_KEY:
+            raise KeyError(f"Unknown structure: {key}")
+        return self.get_mesh_directory() / f"{key}{extension}"
+
     def get_liver_mask_path(self):
         #Return the liver-mask path associated with the current input.
         return self.get_mask_path("liver")

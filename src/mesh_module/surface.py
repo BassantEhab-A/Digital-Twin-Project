@@ -28,7 +28,7 @@ from dataclasses import dataclass
 import numpy as np
 import SimpleITK as sitk
 import vtk
-from vtk.util import numpy_support
+from vtkmodules.util import numpy_support
 
 
 @dataclass(frozen=True)

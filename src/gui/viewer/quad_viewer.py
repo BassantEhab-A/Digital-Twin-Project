@@ -41,6 +41,7 @@ class QuadViewer(QWidget):
         self.mask_volume = None
         self.masks = {}
         self.visible_keys = set()  
+        self.extra_overlays = {}     # e.g. {"resection_removed": MedicalVolume}
         self.crosshair = (0, 0, 0)
 
         self.window_width = 300.0
@@ -88,6 +89,7 @@ class QuadViewer(QWidget):
     def set_volume(self, volume) -> None:
         self.ct_volume = volume
         self.mask_volume = None
+        self.extra_overlays = {}
 
         z, y, x = volume.voxel_data.shape
         self.crosshair = (x // 2, y // 2, z // 2)
@@ -113,9 +115,22 @@ class QuadViewer(QWidget):
  
         self.masks = valid
         self.visible_keys = set(visible_keys) & set(valid)
-        for view in self._slice_views:
-            view.set_masks(valid, self.visible_keys)
+        self._push_slice_masks()
         self.view_3d.set_masks(valid, self.visible_keys)
+
+    def set_extra_overlay(self, key: str, volume=None) -> None:
+        """2D-only overlay that is not a segmented structure (None removes it)."""
+        if volume is None:
+            self.extra_overlays.pop(key, None)
+        elif self.ct_volume is not None and volume.voxel_data.shape == self.ct_volume.voxel_data.shape:
+            self.extra_overlays[key] = volume
+        self._push_slice_masks()
+
+    def _push_slice_masks(self) -> None:
+        masks = {**self.masks, **self.extra_overlays}
+        visible = self.visible_keys | set(self.extra_overlays)
+        for view in self._slice_views:
+            view.set_masks(masks, visible)
  
     def set_mask_visible(self, key: str, visible: bool) -> None:
         if key not in self.masks:
@@ -205,4 +220,4 @@ class QuadViewer(QWidget):
         else:                           # sagittal: u = Y, v = Z
             y, z = u, v
 
-        self._set_crosshair(x, y, z)
+        self._set_crosshair(x, y, z)

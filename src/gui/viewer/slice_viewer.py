@@ -41,8 +41,19 @@ _ORIENTATION_LETTERS = {
     PLANE_SAGITTAL: "A S P I",
 }
 
+# Overlays that are not segmented structures: key -> (color, layer)
+EXTRA_OVERLAYS = {
+    "resection_removed": ("#6b8fd6", 1.5),    # removed region of a virtual resection
+}
+
 # structure key -> RGBA float tuple, computed once
 _RGBA = {k: to_rgba(s.color, MASK_ALPHA) for k, s in STRUCTURE_BY_KEY.items()}
+_RGBA.update({k: to_rgba(c, MASK_ALPHA) for k, (c, _) in EXTRA_OVERLAYS.items()})
+
+
+def _layer(key):
+    s = STRUCTURE_BY_KEY.get(key)
+    return s.layer if s is not None else EXTRA_OVERLAYS[key][1]
 
 
 class SliceView(QWidget):
@@ -216,7 +227,7 @@ class SliceView(QWidget):
         """Blend every visible mask into one RGBA image (or None if empty)."""
         keys = [k for k in self.visible if k in self.masks]
         # Low layer first, so tumors/vessels end up on top of liver/segments.
-        keys.sort(key=lambda k: STRUCTURE_BY_KEY[k].layer)
+        keys.sort(key=_layer)
 
         overlay = np.zeros(ct_shape2d + (4,), dtype=np.float32)
         drawn = False
@@ -278,4 +289,4 @@ class SliceView(QWidget):
         row, col = xyz[row_axis], xyz[col_axis]
         kw = dict(color="lime", linewidth=0.8, alpha=0.9)
         self.axes.axhline(row, **kw)
-        self.axes.axvline(col, **kw)
+        self.axes.axvline(col, **kw)
