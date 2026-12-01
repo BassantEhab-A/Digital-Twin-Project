@@ -178,5 +178,14 @@ Liver-Digital-Twin/
 
 ---
 
+## Phase 2 - Advanced Surgical Planning TODOs
+
+- [ ] **Vessel-aware planning:** Build a patient-specific vascular graph from the portal and hepatic vessel masks, map vessels to Couinaud segments, and flag candidate cutting planes that intersect critical inflow or outflow structures. (Zeinab)
+- [ ] **Functional liver remnant (FLR):** Calculate FLR volume and percentage after each simulated resection, distinguish total FLR from tumor-free/healthy FLR, and make safety thresholds configurable by liver disease or treatment status.(Bassant)
+- [ ] **Uncertainty quantification:** Propagate segmentation, registration, HU/tissue-quality, and cutting-plane uncertainty into FLR and safety estimates; display confidence intervals or risk bands alongside each result.(Bassant)
+- [ ] Validate vessel-aware FLR and uncertainty outputs against annotated cases and review the safety rules with clinical experts before presenting them as planning guidance.(Zeinab)
+
+---
+
 ## 🚀 What's Next?
-Once this MVP is fully working and tested, you can move on to phase two: adding advanced vascular graphs, automated Couinaud segment coloring, and uncertainty quantification!
+Once this MVP is fully working and tested, phase two should prioritize the advanced planning TODOs above: vessel-aware resection, functional liver remnant estimation, and uncertainty-aware safety reporting.
