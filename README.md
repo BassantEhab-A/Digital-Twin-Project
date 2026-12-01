@@ -53,6 +53,8 @@
 
 https://github.com/user-attachments/assets/44afeebf-0320-49b2-a0c8-dbb6f0b47c96
 
+<p><strong>Developer documentation:</strong> See <a href="docs/SEGMENTATION_OPERATIONS.md">Segmentation Operations Guide</a> for logging, profiling, runtime configuration, and troubleshooting.</p>
+
 <h2>Project Directory Tree</h2>
 <p>As managed inside the repository environment, processing operations are fully decoupled from local visualization tools to prevent system dependency pollution:</p>
 

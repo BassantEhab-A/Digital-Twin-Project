@@ -1,6 +1,8 @@
+import numpy as np
+
+
 class MedicalVolume:         # telling python a new datatype called Medical volume
     """A 3D medical image.
- 
       * voxel_data : numpy array indexed (Z, Y, X)   [SimpleITK array order]
       * spacing    : tuple in (X, Y, Z) order        [SimpleITK GetSpacing order]
       * origin     : (X, Y, Z)
@@ -27,4 +29,12 @@ class MedicalVolume:         # telling python a new datatype called Medical volu
         """Spacing in the same order as voxel_data axes."""
         return self.spacing[::-1]
 
- 
+    def geometry_matches(self, other, tolerance=1e-5):
+        """Return whether another volume occupies the same voxel geometry."""
+        if other is None or self.voxel_data.shape != other.voxel_data.shape:
+            return False
+        return (
+            np.allclose(self.spacing, other.spacing, atol=tolerance)
+            and np.allclose(self.origin, other.origin, atol=tolerance)
+            and np.allclose(self.direction, other.direction, atol=tolerance)
+        )

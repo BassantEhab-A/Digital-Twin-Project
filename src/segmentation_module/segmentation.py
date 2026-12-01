@@ -5,9 +5,27 @@ src.core.structures.plan_runs) and leaves one `<key>.nii.gz` per structure
 in the case's results directory."""
 from __future__ import annotations
 from pathlib import Path
-import inspect ,json, os, shutil
+import cProfile
+import inspect ,json, logging, os, shutil
+import time
 import SimpleITK as sitk
 from src.core.stuctures import STRUCTURE_BY_KEY, mask_filename
+
+logger = logging.getLogger(__name__)
+
+
+def _profiling_enabled() -> bool:
+    """Enable profiling without changing normal application behavior."""
+    return os.environ.get("LIVER_PROFILE", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
+def _profile_path(output_dir: Path, task: str) -> Path:
+    profile_dir = output_dir / "profiles"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return profile_dir / f"segmentation-{task}-{stamp}.prof"
 
 
 def _default_device():
@@ -56,7 +74,7 @@ def repair_totalseg_config():
             path.replace(backup)
         except OSError:
             path.unlink(missing_ok=True)
-        print(f"[segmentation] Repaired corrupted settings file: {path}")
+        logger.warning("Repaired corrupted TotalSegmentator settings file: %s", path)
         return path
  
  
@@ -106,7 +124,9 @@ def _write_empty_mask(reference_path, destination) -> None:
     sitk.WriteImage(empty, str(destination))
  
  
-def run_segmentation_task(input_path, output_dir, run, device=None, fast=False):
+def run_segmentation_task(
+    input_path, output_dir, run, device=None, fast=False, profile=None
+):
     """Execute one TotalSegmentator run.
  
     Parameters
@@ -116,6 +136,7 @@ def run_segmentation_task(input_path, output_dir, run, device=None, fast=False):
     run        : src.core.structures.Run (task, expected outputs, roi_subset).
     device     : 'cpu' or 'gpu'. Defaults to GPU when CUDA is available, else CPU.
     fast       : lower-resolution model; only applied to the 'total' task.
+    profile    : enable cProfile for this run. If None, follows LIVER_PROFILE.
  
     Returns
     -------
@@ -152,7 +173,20 @@ def run_segmentation_task(input_path, output_dir, run, device=None, fast=False):
         kwargs["fast"] = True
     kwargs.update(_low_memory_options(totalsegmentator))
  
-    print(f"[segmentation] task='{run.task}' on {input_path.name}")
+    started = time.perf_counter()
+    profile_run = _profiling_enabled() if profile is None else bool(profile)
+    profiler = cProfile.Profile() if profile_run else None
+    profile_path = _profile_path(output_dir, run.task) if profile_run else None
+    if profiler is not None:
+        profiler.enable()
+    logger.info(
+        "Segmentation started task=%s input=%s device=%s fast=%s roi_subset=%s",
+        run.task,
+        input_path.name,
+        device,
+        fast,
+        bool(run.roi_subset),
+    )
     try:
         try:
             totalsegmentator(**kwargs)
@@ -165,8 +199,30 @@ def run_segmentation_task(input_path, output_dir, run, device=None, fast=False):
                     "memory) or run on a machine with more RAM."
                 ) from error
             raise
-        return _collect_outputs(input_path, output_dir, staging, run)
+        results = _collect_outputs(input_path, output_dir, staging, run)
+        elapsed = time.perf_counter() - started
+        logger.info(
+            "Segmentation completed task=%s elapsed_seconds=%.1f outputs=%d",
+            run.task,
+            elapsed,
+            len(results),
+        )
+        return results
+    except Exception:
+        logger.exception("Segmentation failed task=%s", run.task)
+        raise
     finally:
+        if profiler is not None:
+            profiler.disable()
+            try:
+                profiler.dump_stats(str(profile_path))
+                logger.info("Segmentation profile written to %s", profile_path)
+            except Exception:
+                logger.warning(
+                    "Could not write segmentation profile to %s",
+                    profile_path,
+                    exc_info=True,
+                )
         shutil.rmtree(staging, ignore_errors=True)
  
  
@@ -186,7 +242,9 @@ def _collect_outputs(input_path, output_dir, staging, run):
                 f"produce the required file {staged.name}."
             )
         else:
-            print(f"[segmentation] '{key}' not produced - storing an empty mask.")
+            logger.warning(
+                "Segmentation produced no '%s'; storing an empty mask", key
+            )
             _write_empty_mask(input_path, destination)
  
         results[key] = destination

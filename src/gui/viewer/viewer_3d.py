@@ -34,7 +34,7 @@ def _bbox(binary: np.ndarray):
     ys=np.flatnonzero(binary.any(axis=(0,2)))
     xs=np.flatnonzero(binary.any(axis=(0,1)))
     return (zs[0], zs[-1], ys[0], ys[-1], xs[0], xs[-1])
-def mask_bounds_mm(mask_zyx,spacing_xyz, origin_xyz):
+def mask_bounds_mm(mask_zyx, spacing_xyz, origin_xyz, direction=None):
     """(xmin, xmax, ymin, ymax, zmin, zmax) of a mask in mm, or None if empty."""
     box = _bbox(np.asarray(mask_zyx)>0)
     if box is None:
@@ -42,10 +42,32 @@ def mask_bounds_mm(mask_zyx,spacing_xyz, origin_xyz):
     z0, z1, y0, y1, x0, x1 = box
     sx, sy, sz = (float(s) for s in spacing_xyz)
     ox, oy, oz = (float(o) for o in origin_xyz)
-    return (ox+ x0*sx, ox+ (x1+1)*sx,
-            oy+ y0*sy, oy+ (y1+1)*sy,
-            oz+ z0*sz, oz+ (z1+1)*sz)
-def build_mask_mesh(mask_zyx, spacing_xyz, origin_xyz, keep_largest=False):
+    corners = np.array([
+        (x * sx, y * sy, z * sz)
+        for x in (x0, x1 + 1)
+        for y in (y0, y1 + 1)
+        for z in (z0, z1 + 1)
+    ], dtype=float)
+    if direction is not None:
+        corners = corners @ np.asarray(direction, dtype=float).reshape(3, 3).T
+    corners += np.asarray(origin_xyz, dtype=float)
+    minimum = corners.min(axis=0)
+    maximum = corners.max(axis=0)
+    return (
+        minimum[0], maximum[0],
+        minimum[1], maximum[1],
+        minimum[2], maximum[2],
+    )
+
+
+def _apply_direction(mesh, origin_xyz, direction):
+    """Transform mesh points from axis-aligned voxel space to patient space."""
+    matrix = np.asarray(direction, dtype=float).reshape(3, 3)
+    origin = np.asarray(origin_xyz, dtype=float)
+    points = np.asarray(mesh.points, dtype=float) - origin
+    mesh.points = points @ matrix.T + origin
+    return mesh
+def build_mask_mesh(mask_zyx, spacing_xyz, origin_xyz, keep_largest=False, direction=None):
     """Marching cubes on a (Z, Y, X) mask -> smoothed surface in patient mm.
        spacing_xyz / origin_xyz are in (x, y, z) order (SimpleITK order).
         Returns an empty PolyData if the mask is empty.
@@ -77,6 +99,8 @@ def build_mask_mesh(mask_zyx, spacing_xyz, origin_xyz, keep_largest=False):
         mesh = mesh.smooth_taubin(n_iter=30, pass_band=0.08)
     except Exception as err: 
      print(f"[3D] Smoothing skipped: {err}")
+    if direction is not None:
+        _apply_direction(mesh, origin_xyz, direction)
     mesh.compute_normals(inplace=True, auto_orient_normals=False)
     return mesh
 
@@ -91,6 +115,7 @@ class VolumeViewer3D(QWidget):
         self._meshes = {}          # key -> PolyData (cache)
         self._scene_ready = False
         self._dirty = False
+        self._render_queued = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -173,7 +198,9 @@ class VolumeViewer3D(QWidget):
             self._dirty = True            # rendered later from showEvent
             return
         self._dirty = False
-        QTimer.singleShot(0, self.update_display)
+        if not getattr(self, "_render_queued", False):
+            self._render_queued = True
+            QTimer.singleShot(0, self.update_display)
  
     def _safely(self, func) -> None:
         try:
@@ -191,6 +218,7 @@ class VolumeViewer3D(QWidget):
                     self.masks[key].voxel_data,
                     self.ct_volume.spacing_xyz,
                     self.ct_volume.origin,
+                    direction=self.ct_volume.direction,
                     keep_largest=STRUCTURE_BY_KEY[key].keep_largest,
                 )
             finally:
@@ -206,6 +234,7 @@ class VolumeViewer3D(QWidget):
         self.plotter.render()
     def update_display(self) -> None:
         """Full rebuild: new volume or new set of masks."""
+        self._render_queued = False
         self._safely(self._rebuild_scene)
  
     def _rebuild_scene(self) -> None:
@@ -218,7 +247,9 @@ class VolumeViewer3D(QWidget):
         # Stable bounds from ALL masks (cheap, no meshing) so the box and the
         # camera don't move when structures are toggled.
         all_bounds = [
-            b for b in (mask_bounds_mm(m.voxel_data, spacing, origin)
+            b for b in (mask_bounds_mm(
+                m.voxel_data, spacing, origin, self.ct_volume.direction
+            )
                         for m in self.masks.values()) if b is not None
         ]
         empty_labels = [
