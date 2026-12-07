@@ -65,6 +65,9 @@ htmlcov/
 *.log
 logs/
 
+# ===== Local runtime configuration =====
+.env
+
 # ===== OS / temp =====
 *.tmp
 *.bak

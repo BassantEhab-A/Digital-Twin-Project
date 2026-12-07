@@ -42,7 +42,9 @@ class SegmentationTab(QWidget):
         self.group_checks = {}
         for group_key, group_label in GROUPS.items():
             check = QCheckBox(group_label)
-            check.setChecked(True)
+            # Start with the inexpensive core result selected. Optional
+            # structures can be enabled explicitly to avoid surprise runs.
+            check.setChecked(group_key == "liver")
             if group_key == "liver":
                 check.setEnabled(False)       # always needed
                 check.setToolTip("The liver is always segmented.")

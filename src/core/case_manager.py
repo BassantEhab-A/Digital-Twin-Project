@@ -133,8 +133,11 @@ class CaseManager: # The source may be either a NIfTI volume or a DICOM folder.
             except Exception as error:
                 print(f"[CaseManager] Could not read {path.name}: {error}")
                 continue
-            if mask.voxel_data.shape != self.ct_volume.voxel_data.shape:
-                print(f"[CaseManager] {path.name} does not match this CT - skipped.")
+            if not self.ct_volume.geometry_matches(mask):
+                print(
+                    f"[CaseManager] {path.name} does not match this CT "
+                    "geometry - skipped."
+                )
                 continue
             found[structure.key] = mask
  

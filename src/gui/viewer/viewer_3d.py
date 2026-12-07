@@ -654,7 +654,9 @@ class VolumeViewer3D(QWidget):
             self._dirty = True            # rendered later from showEvent
             return
         self._dirty = False
-        QTimer.singleShot(0, self.update_display)
+        if not getattr(self, "_render_queued", False):
+            self._render_queued = True
+            QTimer.singleShot(0, self.update_display)
  
     def _safely(self, func) -> None:
         try:
@@ -686,6 +688,7 @@ class VolumeViewer3D(QWidget):
         self.plotter.render()
     def update_display(self) -> None:
         """Full rebuild: new volume or new set of masks."""
+        self._render_queued = False
         self._safely(self._rebuild_scene)
  
     def _rebuild_scene(self) -> None:
