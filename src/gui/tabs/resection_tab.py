@@ -1,11 +1,14 @@
 """Resection tab: place a cutting plane through the liver and read the remnant.
 
-Two methods: a plane (sliders / 3D widget) or a freehand closed contour drawn
-on the liver in the 3D view. UI only - the cut itself is done in
-src.resection_module and wired up in MainWindow. Plane controls are debounced, so dragging a slider re-cuts the
-liver a few times per second instead of on every pixel.
+Three methods: a plane (sliders / 3D widget), a freehand closed contour or a 3D
+brush. UI only - the cut itself is done in src.resection_module and wired up in
+ResectionController; the texts of the reports are in report_text.py. Plane controls
+are debounced, so dragging a slider re-cuts the liver a few times per second
+instead of on every pixel.
 """
 from __future__ import annotations
+
+from html import escape
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -13,14 +16,14 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QSlider, QVBoxLayout, QWidget,
 )
 
-from src.resection_module import LIVER_CONDITIONS, PRESETS
+from src.gui.tabs import report_text
+from src.gui.viewer.viewer_3d import RESECTION_COLORS
+from src.resection_module import DISCLAIMER, LEVEL_COLORS, LIVER_CONDITIONS, PRESETS
+from src.resection_module.brush import DEPTH_LIMITS_MM, RADIUS_LIMITS_MM
 
 TILT_LIMIT_DEG = 60
 OFFSET_STEP_MM = 0.5          # slider resolution
 DEBOUNCE_MS = 60
-
-RETAINED_COLOR = "#d98c7a"
-REMOVED_COLOR = "#6b8fd6"
 
 
 class ResectionTab(QWidget):
@@ -44,10 +47,12 @@ class ResectionTab(QWidget):
     undo_requested = Signal()
     redo_requested = Signal()
     reset_requested = Signal()
+    highlight_toggled = Signal(bool)             # affected branches in the 3D view
 
     def __init__(self):
         super().__init__()
         self._offset_range = (-100.0, 100.0)
+        self._save_warning = False
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(DEBOUNCE_MS)
@@ -187,13 +192,13 @@ class ResectionTab(QWidget):
         bl.addLayout(mode_row)
         size_form = QFormLayout()
         self.radius_spin = QDoubleSpinBox()
-        self.radius_spin.setRange(1.0, 40.0)
+        self.radius_spin.setRange(*RADIUS_LIMITS_MM)
         self.radius_spin.setDecimals(1)
         self.radius_spin.setSingleStep(0.5)
         self.radius_spin.setValue(8.0)
         self.radius_spin.setSuffix(" mm")
         self.depth_brush_spin = QDoubleSpinBox()
-        self.depth_brush_spin.setRange(0.0, 80.0)
+        self.depth_brush_spin.setRange(*DEPTH_LIMITS_MM)
         self.depth_brush_spin.setDecimals(1)
         self.depth_brush_spin.setValue(10.0)
         self.depth_brush_spin.setSuffix(" mm")
@@ -226,8 +231,8 @@ class ResectionTab(QWidget):
         dform = QFormLayout(self.display_group)
         self.part_checks, self.part_opacity = {}, {}
         for part, text, color, opacity in (
-            ("retained", "Retained (remnant)", RETAINED_COLOR, 100),
-            ("removed", "Removed (resected)", REMOVED_COLOR, 35),
+            ("retained", "Retained (remnant)", RESECTION_COLORS["retained"], 100),
+            ("removed", "Removed (resected)", RESECTION_COLORS["removed"], 35),
         ):
             check = QCheckBox(text)
             check.setChecked(True)
@@ -293,9 +298,34 @@ class ResectionTab(QWidget):
         self.save_button = QPushButton("Save resection")
         self.save_button.clicked.connect(self.save_requested.emit)
         rform.addRow(self.save_button)
-        note = QLabel("Research prototype - not for clinical decisions.")
+        self.save_label = QLabel("")
+        self.save_label.setWordWrap(True)
+        self.save_label.setStyleSheet("font-size:11px;")
+        rform.addRow(self.save_label)
+        note = QLabel(DISCLAIMER)
         note.setStyleSheet("color:#888; font-size:10px;")
         rform.addRow(note)
+
+        # ---- cut assessment (all methods; planes also before validation) ---
+        self.assessment_group = QGroupBox("Cut assessment (vessels)")
+        al = QVBoxLayout(self.assessment_group)
+        self.level_label = QLabel("")
+        self.level_label.setWordWrap(True)
+        self.level_label.setAlignment(Qt.AlignCenter)
+        al.addWidget(self.level_label)
+        self.highlight_check = QCheckBox("Highlight affected branches in 3D")
+        self.highlight_check.setChecked(True)
+        self.highlight_check.setToolTip(
+            "Drawn over the liver, in the colour of their level:\n"
+            "tubes = branches of the remnant that are cut off from their root,\n"
+            "or major vessels close to the cut; balls = where a vessel is cut.")
+        self.highlight_check.toggled.connect(self.highlight_toggled.emit)
+        al.addWidget(self.highlight_check)
+        self.assessment_label = QLabel("")
+        self.assessment_label.setWordWrap(True)
+        self.assessment_label.setTextFormat(Qt.RichText)
+        self.assessment_label.setStyleSheet("font-size:11px;")
+        al.addWidget(self.assessment_label)
 
         # ---- vessels & tumour (all methods, after validation) --------------
         self.vessel_group = QGroupBox("Vessels && tumour")
@@ -307,7 +337,8 @@ class ResectionTab(QWidget):
         vl.addWidget(self.vessel_label)
 
         for w in (top, self.plane_group, self.freehand_group, self.brush_group,
-                  self.display_group, self.results_group, self.vessel_group):
+                  self.display_group, self.assessment_group, self.results_group,
+                  self.vessel_group):
             layout.addWidget(w)
         layout.addStretch()
 
@@ -341,11 +372,13 @@ class ResectionTab(QWidget):
 
     def set_active(self, active: bool) -> None:
         for w in (self.plane_group, self.freehand_group, self.brush_group, self.display_group,
-                  self.results_group, self.vessel_group, self.clear_button):
+                  self.results_group, self.assessment_group, self.vessel_group,
+                  self.clear_button):
             w.setEnabled(active)
         if not active:
             self.set_brush_on(False, emit=False)
             self.show_vessel_analysis(None)
+            self.show_cut_assessment(None)
             self.set_drawing(False, emit=False)
             self.set_contour_report(None)
             self.widget_check.blockSignals(True)
@@ -435,8 +468,6 @@ class ResectionTab(QWidget):
         self.brush_button.setChecked(on)
         self.brush_button.setText("Brushing... (click to stop)" if on else "Brush")
         self.brush_button.blockSignals(False)
-        if not emit:
-            return
 
     def brush_mode(self) -> str:
         return "cut" if self.cut_mode_button.isChecked() else "restore"
@@ -463,44 +494,49 @@ class ResectionTab(QWidget):
             f"{n_undo} stroke(s)" + (f", {n_redo} to redo" if n_redo else "")
             + f" &middot; {removed_ml:.1f} mL removed" if n_undo or n_redo else "No strokes yet.")
 
-    # ------------------------------------------------------------- vessels
-    _VESSEL_NAMES = {"liver_vessels": "Hepatic vessels",
-                     "portal_vein_and_splenic_vein": "Portal / splenic vein",
-                     "inferior_vena_cava": "Inferior vena cava"}
+    # ------------------------------------------------------ cut assessment
+    def show_cut_assessment(self, assessment, message=None, checking=False) -> None:
+        """assessment: CutAssessment, or None (then the vessels are not assessed)."""
+        if assessment is None:
+            if checking:
+                self._show_level(None, "Checking the vessels...")
+                self.assessment_label.setText("You can keep working; the newest cut is checked.")
+            elif message:
+                self._show_level("UNKNOWN", "UNKNOWN")
+                self.assessment_label.setText(escape(message))
+            else:
+                self._show_level(None, "Not assessed yet")
+                self.assessment_label.setText("Planes are checked when they stop moving; other "
+                                              "cuts when they are validated.")
+            return
+        self._show_level(assessment.level, f"{assessment.level} - {assessment.stage}")
+        self.assessment_label.setText(report_text.assessment(assessment))
 
+    def _show_level(self, level, text) -> None:
+        self.level_label.setText(text)
+        self.level_label.setStyleSheet(
+            "color:#666; padding:4px;" if level is None else
+            f"background:{LEVEL_COLORS[level]}; color:white; font-weight:bold; "
+            "padding:4px; border-radius:4px;")
+
+    def set_save_note(self, text: str, warning: bool = False) -> None:
+        self._save_warning = warning
+        self.save_label.setText(text)
+        self.save_label.setStyleSheet(
+            f"font-size:11px; color:{LEVEL_COLORS['CRITICAL'] if warning else '#444'};")
+
+    def clear_save_note(self) -> None:
+        """The cut changed. A warning stays until the next save."""
+        if not self._save_warning:
+            self.set_save_note("")
+
+    # ------------------------------------------------------------- vessels
     def show_vessel_analysis(self, analysis, missing_message=None) -> None:
         if analysis is None:
             self.vessel_label.setText(missing_message or
                                       "Validate a cut to analyse the vessels and the tumour.")
             return
-        rows = []
-        vessels = analysis.get("vessels", {})
-        if not vessels:
-            rows.append("<i>No vessel segmentation loaded - run the 'Vessels' segmentation "
-                        "to analyse transected vessels.</i>")
-        for key, v in vessels.items():
-            line = (f"<b>{self._VESSEL_NAMES.get(key, key)}</b>: {v['removed_ml']:.2f} of "
-                    f"{v['in_liver_ml']:.1f} mL (in liver) removed")
-            if v["n_transections"]:
-                line += (f"; <b>{v['n_transections']}</b> transected, largest &asymp; "
-                         f"{v['largest_transection_mm']:.1f} mm")
-            if v["newly_disconnected_ml"] >= 0.05:
-                line += (f"; <span style='color:#c62828'>{v['newly_disconnected_ml']:.2f} mL "
-                         "cut off from the main vessel tree</span>")
-            rows.append(line)
-        t = analysis.get("tumor")
-        if t:
-            colour = "#2e7d32" if t["fully_removed"] else "#c62828"
-            text = ("fully removed" if t["fully_removed"]
-                    else f"{t['remaining_ml']:.1f} mL remains in the remnant")
-            margin = "" if t["min_margin_mm"] is None else \
-                f"; closest margin &asymp; {t['min_margin_mm']:.1f} mm"
-            rows.append(f"<b>Tumour</b>: {t['removed_percent']:.0f}% removed, "
-                        f"<span style='color:{colour}'>{text}</span>{margin}")
-        rows.append("<span style='color:#888'>Voxel-based estimates: calibre = equivalent "
-                    "diameter perpendicular to the vessel axis; margin = smallest gap between "
-                    "removed tumour and remnant.</span>")
-        self.vessel_label.setText("<br>".join(rows))
+        self.vessel_label.setText(report_text.vessel_analysis(analysis))
 
     # ------------------------------------------------------------- freehand
     def _on_draw(self, on):
@@ -521,66 +557,14 @@ class ResectionTab(QWidget):
         return None if self.through_check.isChecked() else float(self.depth_spin.value())
 
     def set_contour_report(self, report) -> None:
-        if report is None:
-            self._contour_html = "No contour yet."
-            self.contour_label.setText(self._contour_html)
-            self.cut_button.setEnabled(False)
-            return
-        v = report.values
-        lines = [f"<b>Contour {'valid' if report.passed else 'NOT valid'}</b>: "
-                 f"{v.get('points', 0)} points, {v.get('perimeter_mm', 0):.0f} mm, "
-                 f"{v.get('enclosed_area_mm2', 0):.0f} mm&sup2;"]
-        lines += [f"<span style='color:#c62828'>&#10007; {m}</span>" for m in report.messages]
-        self._contour_html = "<br>".join(lines)
-        self.contour_label.setText(self._contour_html)
-        self.cut_button.setEnabled(report.passed)
-
-    def set_cut_report(self, report) -> None:
-        """Freehand cut: the full validation (split + cutting surface)."""
-        self.set_validation_report(report)
-
-    _CHECK_NAMES = {
-        "masks_partition_original_exactly": "removed + remnant masks = original liver mask",
-        "removes_tissue": "removes tissue", "keeps_tissue": "keeps tissue",
-        "tool_closed": "removal region closed",
-        "rasterization_matches_cut": "rasterised region matches the cut",
-        "removed_mesh_closed": "resected mesh closed", "remnant_mesh_closed": "remnant mesh closed",
-        "removed_mesh_outward": "resected mesh outward", "remnant_mesh_outward": "remnant mesh outward",
-        "removed_mesh_matches_mask": "resected mesh matches its mask",
-        "remnant_mesh_matches_mask": "remnant mesh matches its mask",
-        "removed_components_consistent": "resected components consistent",
-        "remnant_components_consistent": "remnant components consistent",
-        "mesh_volume_conserved": "mesh volume conserved",
-        "contour_on_cut_surface": "cut passes through the contour",
-        "cut_surface_exists": "cut enters the liver",
-        "cut_surface_manifold": "cutting surface manifold",
-        "cut_boundary_on_liver": "cut edge on the liver surface",
-    }
+        self.contour_label.setText("No contour yet." if report is None else report_text.contour(report))
+        self.cut_button.setEnabled(report is not None and report.passed)
 
     def set_validation_report(self, report) -> None:
         if report is None:
             self.validation_label.setText("")
             return
-        v = report.values
-        rows = [f"<b>{'Validated' if report.passed else 'Validation FAILED'}</b> "
-                f"<span style='color:#666'>(meshes: {v.get('mesh_source', '-')})</span>"]
-        for key, ok in report.checks.items():
-            mark = "<span style='color:#2e7d32'>&#10003;</span>" if ok else \
-                   "<span style='color:#c62828'>&#10007;</span>"
-            rows.append(f"{mark} {self._CHECK_NAMES.get(key, key)}")
-
-        def comps(part):
-            sig = v.get(f"{part}_voxel_components_significant", 0)
-            frag = v.get(f"{part}_aliasing_fragments_ml", 0.0)
-            return f"{sig} piece(s)" + (f" + {frag:.2f} mL fragments" if frag else "")
-        rows.append(
-            f"<span style='color:#444'>Components: resected {comps('removed')}, remnant "
-            f"{comps('remnant')}.<br>Mesh volume: parts {v.get('parts_mesh_ml', 0) / 1:.1f} vs liver "
-            f"{v.get('liver_mesh_ml', 0):.1f} mL ({100 * v.get('mesh_conservation_rel', 0):+.2f} %). "
-            f"Dice mesh/mask: {v.get('removed_mesh_vs_mask_dice', 0):.3f} / "
-            f"{v.get('remnant_mesh_vs_mask_dice', 0):.3f}.</span>")
-        rows += [f"<span style='color:#b26a00'>&#9888; {w}</span>" for w in report.warnings]
-        self.validation_label.setText("<br>".join(rows))
+        self.validation_label.setText(report_text.validation(report))
 
     def set_validated_state(self, validated: bool, can_validate: bool = True) -> None:
         self.validate_button.setEnabled(can_validate and not validated)

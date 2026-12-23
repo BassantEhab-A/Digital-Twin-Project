@@ -1,6 +1,8 @@
 # Core numerical and medical-image processing
 numpy==2.2.6
 SimpleITK==2.5.5
+scipy>=1.11
+scikit-image>=0.24
 pydicom==3.0.2
 
 # Liver segmentation (also installs PyTorch, nnU-Net and nibabel)
@@ -15,11 +17,11 @@ pyvistaqt==0.11.3
 # Desktop GUI
 PySide6==6.11.1
 
+# Reads .env at start-up (main.py)
+python-dotenv>=1.0
+
 # Tests (optional): python -m pytest tests
 pytest>=8.0
 
 # Notes
-# - sympy is imported in src/gui/viewer/pane_header.py (an unused import). It is
-#   installed together with PyTorch, so it is not pinned here; removing that
-#   import would remove the dependency.
 # - For GPU segmentation install a CUDA build of PyTorch first, see https://pytorch.org.

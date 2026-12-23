@@ -6,6 +6,8 @@ from datetime import datetime
 from pathlib import Path
 
 from src.mesh_module.surface import save_surface
+from src.resection_module.cut_assessment import unknown_report
+from src.resection_module.safety import DISCLAIMER
 from src.resection_module.split import save_mask_like_reference, verify_saved_masks
 
 
@@ -60,8 +62,10 @@ def export_resection(result, out_dir, safety=None, condition=None,
     if safety is not None:
         report.update(safety_level=safety.level,
                       safety_threshold_percent=safety.threshold_percent,
-                      safety_message=safety.message)
-    report["disclaimer"] = "Research prototype - not for clinical decisions."
+                      safety_message=safety.message,
+                      safety_vascular_level=safety.vascular_level or "NOT ASSESSED")
+    report.setdefault("cut_assessment", unknown_report("The vessels were not assessed."))
+    report["disclaimer"] = DISCLAIMER
     report_path = out_dir / "resection_report.json"
     with open(report_path, "w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2)

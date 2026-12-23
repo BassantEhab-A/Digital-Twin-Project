@@ -1,6 +1,4 @@
 """Split the liver into removed / remnant parts, validate, and rasterise to masks.
-
-Source of truth
 ---------------
 The ORIGINAL liver segmentation (voxel mask on the CT grid) is never replaced
 by a mesh. The cut is represented by a closed "removal region" surface (tool):
@@ -41,10 +39,10 @@ import SimpleITK as sitk
 import vtk
 from vtkmodules.util import numpy_support
 
+from src.core.geometry import geometry_differences, index_to_world_matrix, mask_bbox
 from src.core.medical_volume import MedicalVolume
-from src.mesh_module.surface import SurfaceOptions, build_surface, index_to_world_matrix, mask_bbox
-from src.mesh_module.validation import (_count_feature_edges, _points, _signed_volume_and_centroid,
-                                        _triangles, compare_headers)
+from src.mesh_module.surface import SurfaceOptions, build_surface, transform_polydata
+from src.mesh_module.validation import _points, _triangles, mesh_is_closed, mesh_volume_ml
 
 MESH_FROM_CLIP = "clipped liver surface (vtkClipClosedSurface)"
 MESH_FROM_MASKS = "re-meshed from the voxel masks (vtkFlyingEdges3D)"
@@ -99,20 +97,6 @@ class SplitTolerances:
 
 
 # ================================================================ geometry
-def _transform(poly, matrix4) -> vtk.vtkPolyData:
-    m = vtk.vtkMatrix4x4()
-    for r in range(4):
-        for c in range(4):
-            m.SetElement(r, c, float(matrix4[r, c]))
-    t = vtk.vtkTransform()
-    t.SetMatrix(m)
-    f = vtk.vtkTransformPolyDataFilter()
-    f.SetInputData(poly)
-    f.SetTransform(t)
-    f.Update()
-    return f.GetOutput()
-
-
 def rasterize_closed_surface(poly, reference, bbox=None) -> np.ndarray:
     """Voxels of `reference`'s grid whose CENTRE lies inside a closed surface.
 
@@ -132,7 +116,7 @@ def rasterize_closed_surface(poly, reference, bbox=None) -> np.ndarray:
 
     to_index = np.linalg.inv(index_to_world_matrix(reference.spacing, reference.origin,
                                                    reference.direction))
-    poly_idx = _transform(poly, to_index)
+    poly_idx = transform_polydata(poly, to_index)
 
     stencil = vtk.vtkPolyDataToImageStencil()
     stencil.SetInputData(poly_idx)
@@ -168,13 +152,6 @@ def box_surface(bounds) -> vtk.vtkPolyData:
     return poly
 
 
-def plane_tool(plane, liver_bounds, margin_mm=20.0) -> vtk.vtkPolyData:
-    """Closed removal region of a plane cut: box around the liver, removed side."""
-    from src.resection_module.plane_cut import clip_closed_surface
-    b = np.asarray(liver_bounds, float) + np.array([-1, 1, -1, 1, -1, 1]) * margin_mm
-    return clip_closed_surface(box_surface(b), plane)
-
-
 # ================================================================ measurements
 def mesh_components(poly):
     """[(n_triangles, volume_ml), ...] per connected piece, largest first."""
@@ -206,19 +183,6 @@ def voxel_components(binary: np.ndarray, voxel_ml: float):
     labels = sitk.ConnectedComponent(sitk.GetImageFromArray(binary.astype(np.uint8)), False)
     sizes = np.bincount(sitk.GetArrayViewFromImage(labels).ravel())[1:]
     return sorted((float(s) * voxel_ml for s in sizes), reverse=True)
-
-
-def mesh_is_closed(poly) -> bool:
-    return (poly.GetNumberOfCells() > 0
-            and _count_feature_edges(poly, True, False) == 0
-            and _count_feature_edges(poly, False, True) == 0)
-
-
-def mesh_volume_ml(poly) -> float:
-    if poly is None or poly.GetNumberOfCells() == 0:
-        return 0.0
-    v, _ = _signed_volume_and_centroid(_points(poly), _triangles(poly))
-    return v / 1000.0
 
 
 def dice(a: np.ndarray, b: np.ndarray) -> float:
@@ -254,7 +218,7 @@ def split_and_validate(liver_surface, liver_mask, ct_volume, tool,
     report = Report()
 
     # ---- 0. the original segmentation must already be on the CT grid -----
-    mismatch = compare_headers(liver_mask, ct_volume, _HeaderTol())
+    mismatch = geometry_differences(liver_mask, ct_volume)
     if mismatch:
         raise ValueError("The liver mask is not on the CT grid (" + "; ".join(mismatch) +
                          "). Refusing to resample the original segmentation.")
@@ -400,12 +364,6 @@ def split_and_validate(liver_surface, liver_mask, ct_volume, tool,
     remnant_vol = MedicalVolume(remnant.astype(np.uint8), *geo)
     meshes = {"removed": removed_mesh, "remnant": remnant_mesh}
     return removed_vol, remnant_vol, meshes, report, volumes
-
-
-@dataclass(frozen=True)
-class _HeaderTol:
-    header_mm: float = 1e-3
-    header_direction: float = 1e-4
 
 
 # ================================================================ saving

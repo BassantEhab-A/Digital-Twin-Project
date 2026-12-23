@@ -19,16 +19,17 @@ Model (pure NumPy, no Qt, no VTK)
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
+from src.core.geometry import geometry_differences, index_to_world_matrix, mask_bbox
 from src.core.medical_volume import MedicalVolume
-from src.mesh_module.surface import index_to_world_matrix, mask_bbox
-from src.mesh_module.validation import compare_headers
 
 CUT = "cut"
 RESTORE = "restore"
+RADIUS_LIMITS_MM = (1.0, 40.0)
+DEPTH_LIMITS_MM = (0.0, 80.0)
 
 
 @dataclass
@@ -115,7 +116,7 @@ class BrushSession:
     """Brush state on one case. The original liver mask is read-only."""
 
     def __init__(self, liver_mask: MedicalVolume, ct_volume: MedicalVolume):
-        problems = compare_headers(liver_mask, ct_volume, _HeaderTol())
+        problems = geometry_differences(liver_mask, ct_volume)
         if problems:
             raise ValueError("The liver mask is not on the CT grid (" + "; ".join(problems) +
                              "). Refusing to resample the original segmentation.")
@@ -250,12 +251,6 @@ class BrushSession:
 
     def strokes(self) -> list:
         return [op.stroke.to_dict() for op in self.history]
-
-
-@dataclass(frozen=True)
-class _HeaderTol:
-    header_mm: float = 1e-3
-    header_direction: float = 1e-4
 
 
 def mask_digest(array) -> str:

@@ -3,16 +3,15 @@ from src.mesh_module.surface import (
     SurfaceOptions,
     build_surface,
     build_surface_from_volume,
-    index_to_world_matrix,
     largest_component,
-    mask_world_bounds,
     prepare_mask_volume,
     save_surface,
+    transform_polydata,
 )
 from src.mesh_module.validation import MeshReport, Tolerances, validate_surface
 
 __all__ = [
     "SurfaceOptions", "build_surface", "build_surface_from_volume",
-    "index_to_world_matrix", "largest_component", "prepare_mask_volume", "mask_world_bounds", "save_surface",
+    "largest_component", "prepare_mask_volume", "save_surface", "transform_polydata",
     "MeshReport", "Tolerances", "validate_surface",
 ]

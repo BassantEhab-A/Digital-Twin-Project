@@ -1,5 +1,87 @@
 # Changelog
 
+# Latest changes  22 Dec. 2026 (vessel flags in the interface)
+
+# Added
+- Affected branches highlighted in the 3D view: branches of the remnant cut off from their root, major vessels close to the cut, and the places where a vessel is cut, in the colour of their level. Can be switched off in the Resection tab.
+- `branches_cut_off_in_remnant` for each tree and the research-only disclaimer in `cut_assessment` of `resection_report.json`.
+- `src/gui/background.py`, `tests/test_vessel_flags.py`.
+
+# Changed
+- Vessel checks and the vessel / tumour analysis run in a background thread; the window no longer freezes (about 10 s before, for the first check of a real case).
+- "Save resection" waits for the vessel check. If the cut changes first, nothing is saved and the tab says so.
+- The Resection tab shows the level as a coloured banner, all flags, and the first 6 vessels cut.
+
+# Latest changes  22 Dec. 2026 (cut assessment)
+
+# Added
+- `src/resection_module/cut_assessment.py`: one function for plane, freehand and brush cuts. Reports every crossed vessel (tree, branch, diameter, position, segments, remnant volume affected), the remnant that loses its path to the portal or hepatic root, and a level: EXPECTED, WARNING, UNKNOWN or CRITICAL.
+- Fast check of a plane on the graph, before validation.
+- Remnant volume that keeps both inflow and outflow, shown next to the FLR.
+- `src/resection_module/cut_thresholds.py`: all thresholds, labelled as unvalidated engineering defaults and written in every report.
+- "Cut assessment" box in the Resection tab; `cut_assessment` in `resection_report.json`.
+- `docs/CUT_ASSESSMENT.md`, `tests/test_cut_assessment.py`.
+
+# Changed
+- The FLR label no longer says SAFE from volume alone. Without a complete vascular assessment that found nothing it says VOLUME ONLY, with the level of the vessels.
+- A vascular graph older than its vessel mask is treated as missing.
+
+# Latest changes  22 Dec. 2026 (Couinaud mapping)
+
+# Added
+- `src/vascular_module/couinaud.py`: length fraction of every portal edge inside each Couinaud segment; edges that span several segments or follow a border are marked ambiguous, with their candidates. Hepatic vein edges list the adjacent segments instead.
+- `src/vascular_module/territories.py`: portal supply and hepatic drainage territories by nearest branch, for each edge and for everything beyond it. Labelled as a geometric approximation, not measured perfusion.
+- `scripts/map_couinaud.py`: writes `<kind>_couinaud.json` and `<kind>_territories_approx.nii.gz` for each system separately.
+- `docs/COUINAUD_MAPPING.md`: principle of every step and limits.
+- `tests/test_couinaud.py`.
+
+# Changed
+- Graph files list every edge after its parent, and this is checked on loading.
+
+# Latest changes  22 Dec. 2026 (vascular graphs)
+
+# Added
+- `src/vascular_module` (no Qt): one rooted graph per vascular system, portal and hepatic never joined. Nodes: root, bifurcation, endpoint. Edges: centreline in LPS mm, length, mean and minimum diameter, parent, children.
+- Portal root on the main trunk at the hilum (needs the liver mask); splenic / mesenteric veins are left out and reported. One or more hepatic roots at the IVC. Manual roots in LPS mm.
+- Loops opened, links cut between two roots, disconnected pieces (volume, gap) and excluded vessels are all listed in the JSON; gaps are never bridged.
+- `scripts/build_vascular_graphs.py`: writes `results/<case>/vascular/portal_graph.json` and `hepatic_graph.json`.
+- `docs/VASCULAR_GRAPH.md`: principle of every step, measured accuracy, limits.
+- `tests/test_vascular_graph.py`: synthetic trees with known answers, isotropic, anisotropic and oblique.
+
+# Changed
+- `scikit-image` is now a direct requirement (already installed with TotalSegmentator).
+
+
+# Latest changes  22 Dec. 2026 (expert vessel masks)
+
+# Added
+- Imported structures `portal_vein` and `hepatic_vein`; they never trigger a TotalSegmentator run.
+- `scripts/import_ircadb_masks.py`: imports the 3D-IRCADb `MASKS_DICOM` vessels. Shape, spacing, origin and direction are checked against `PATIENT_DICOM`; on any mismatch it stops and writes nothing.
+- `src/segmentation_module/venous_split.py`: separates hepatic veins, IVC and other veins (e.g. renal) in `venoussystem` (or `venacava`, in the 8 cases without it), and locates the hepatic roots.
+- Vessel analysis uses the expert masks instead of `liver_vessels` and `portal_vein_and_splenic_vein`, so no vessel is counted twice; the TotalSegmentator masks remain the fallback.
+- Hepatic veins: volume that no longer drains to the IVC, judged from the hepatic roots, and number of IVC junctions kept.
+- Portal inflow and hepatic outflow are reported as AVAILABLE or UNKNOWN in the Resection tab and `resection_report.json`. A missing mask is never read as "no vessel".
+- Segmentation tab: "Load Saved Masks Only" shows saved and imported masks without running a model.
+- `tests/test_expert_masks.py`.
+
+# Fixed
+- Selecting a 3D-IRCADb case folder loaded `LABELLED_DICOM` instead of the CT. `PATIENT_DICOM` is now used, label and mask folders are never taken for a CT, and a folder with several patients is refused.
+
+
+# Latest changes  22 Dec. 2026 (case identity)
+
+# Added
+- `src/core/case_identity.py`: readable case name plus a SHA-256 fingerprint of the CT voxels and geometry, recorded in `results/<case>/case.json`.
+- `tests/test_case_identity.py`.
+
+# Changed
+- A results folder is reused only if its `case.json` matches the loaded CT. Folders of another scan, or without a valid `case.json`, are left untouched and `results/<case>__<fingerprint>/` is used instead.
+- The Data tab shows the case name instead of the selected DICOM folder's name.
+
+# Fixed
+- All 3D-IRCADb cases were named `PATIENT_DICOM` and shared one results folder, so a converted CT or masks could come from another patient. The name now comes from the case folder, e.g. `3Dircadb1.7`.
+
+
 # Latest changes  29 Nov. 2026 (3D brush, vascular analysis)
 
 # Added

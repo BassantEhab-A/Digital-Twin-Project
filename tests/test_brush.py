@@ -48,7 +48,7 @@ def _stroke(case, view, mode=CUT, radius=6.0, depth=6.0, n=25):
 
 
 def _world(liver):
-    from src.mesh_module.surface import index_to_world_matrix
+    from src.core.geometry import index_to_world_matrix
     zyx = np.argwhere(liver.voxel_data > 0)
     m = index_to_world_matrix(liver.spacing, liver.origin, liver.direction)
     return zyx, zyx[:, ::-1] @ m[:3, :3].T + m[:3, 3]

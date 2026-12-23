@@ -1,28 +1,29 @@
-"""
-3D viewer pane (PyVista/VTK) that displays ONLY the liver surface.
+"""3D view (PyVista / VTK): structure surfaces, the cut liver and vessel flags.
 
+The mouse tools (freehand contour, brush) are in surface_tools.py.
 """
 from __future__ import annotations
-import traceback   
+
+import logging
 
 import numpy as np
 import pyvista as pv
-import vtk
 from pyvistaqt import QtInteractor
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
-from src.core.stuctures import STRUCTURE_BY_KEY
+
+from src.core.geometry import mask_world_bounds
+from src.core.structures import STRUCTURE_BY_KEY
 from src.gui.viewer.pane_header import PaneHeader
+from src.gui.viewer.surface_tools import LINE_LIFT_MM, BrushTool, FreehandTool
 from src.mesh_module import (SurfaceOptions, build_surface_from_volume,
-                              mask_world_bounds, prepare_mask_volume,
-                              validate_surface)
-from src.resection_module import CAP_LABEL_ARRAY
-from src.resection_module.freehand import display_ray
+                             prepare_mask_volume, validate_surface)
+from src.resection_module import CAP_LABEL_ARRAY, LEVEL_COLORS
 
+logger = logging.getLogger(__name__)
 
-LIVER_COLOR = "#d98c7a"        
-BACKGROUND = "#e8ebf0"  
-LIVER_CONTEXT_OPACITY = 0.30   # liver opacity while other structures are shown        
+BACKGROUND = "#e8ebf0"
+LIVER_CONTEXT_OPACITY = 0.30   # liver opacity while other structures are shown
 BOX_COLOR = "magenta"
 BOX_LINE_WIDTH = 1.5
 BOX_PADDING = 15.0             # mm of padding around the liver bounds
@@ -30,7 +31,7 @@ LABEL_COLOR = "magenta"
 LABEL_FONT_SIZE = 18
 LABEL_OFFSET = 30.0            # mm from the box face to the label
 
-idle_message= "Run Segmentation to see the 3D structures."
+IDLE_MESSAGE = "Run Segmentation to see the 3D structures."
 
 # Virtual resection display
 RESECTION_COLORS = {"retained": "#d98c7a", "removed": "#6b8fd6"}
@@ -38,22 +39,29 @@ RESECTION_CAP_COLORS = {"retained": "#8c3f2e", "removed": "#2f4f8f"}   # cut fac
 CUT_PLANE_COLOR = "#ffd60a"
 CUT_PLANE_OPACITY = 0.25
 CONTOUR_COLOR = "#e11d48"
-STROKE_COLOR = "#facc15"
 CUT_SURFACE_COLOR = "#ffd60a"
-CONTOUR_LIFT_MM = 0.4          # draw lines slightly toward the camera (no z-fighting)
-STROKE_MIN_STEP_MM = 0.5
-BRUSH_COLORS = {"cut": "#ef4444", "restore": "#22c55e"}
-BRUSH_MIN_MM, BRUSH_MAX_MM = 1.0, 40.0
-DEPTH_MAX_MM = 80.0
-WHEEL_FACTOR = 1.1
+FLAG_TUBE_SCALE = 1.2          # wider than the vessel, so that it covers its mesh
+FLAG_MIN_RADIUS_MM = 1.0
+FLAG_DEPTH_OFFSET = -66000     # large enough to pass in front of everything
+FLAG_CUT_RADIUS_MM = 2.5       # ball where a vessel is cut
 
-def mask_bounds_mm(mask_zyx, spacing_xyz, origin_xyz, direction=None):
-    """(xmin, xmax, ymin, ymax, zmin, zmax) of a mask in mm, or None if empty.
 
-    Voxel-edge bounds in patient space; honours the direction matrix.
-    """
-    return mask_world_bounds(mask_zyx, spacing_xyz, origin_xyz, direction
-                             if direction is not None else np.eye(3).ravel())
+def flag_meshes(assessment) -> dict:
+    """{level: PolyData} of affected branches (tubes) and cut positions (balls)."""
+    parts = {}
+    for branch in assessment.affected:
+        radius = max(0.5 * branch.diameter_mm * FLAG_TUBE_SCALE, FLAG_MIN_RADIUS_MM)
+        for line in branch.lines:
+            # the centreline is sampled twice per voxel: far more than a tube needs
+            line = np.vstack([line[:-1:4], line[-1:]])
+            parts.setdefault(branch.level, []).append(
+                pv.lines_from_points(line).tube(radius=radius, n_sides=10))
+    for row in assessment.crossed:
+        if not row["already_cut_off"]:
+            parts.setdefault(row["level"], []).append(pv.Sphere(
+                radius=FLAG_CUT_RADIUS_MM, center=row["position_lps"],
+                theta_resolution=12, phi_resolution=12))
+    return {level: pv.merge(meshes, merge_points=False) for level, meshes in parts.items()}
 
 
 def build_mask_mesh(mask_volume, keep_largest=False):
@@ -70,12 +78,13 @@ def build_mask_mesh(mask_volume, keep_largest=False):
         report = validate_surface(poly, meshed)
         state = "closed" if report.is_closed else "NOT CLOSED"
         state += ", aligned" if report.is_aligned else ", NOT ALIGNED"
-        print(f"[3D] {mesh.n_cells:,} triangles, {state}, "
-              f"{report.signed_volume_ml:.1f} mL")
+        logger.info("3D surface: %d triangles, %s, %.1f mL",
+                    mesh.n_cells, state, report.signed_volume_ml)
     return mesh
 
+
 class VolumeViewer3D(QWidget):
-    """GPU-accelerated 3D view showing only the liver surface."""
+    """GPU-accelerated 3D view of the segmented structures and of a resection."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -94,14 +103,8 @@ class VolumeViewer3D(QWidget):
         self._plane_visible = True
         self._widget_callback = None                 # set while the 3D plane widget is on
         self._plane_widget = None
-        # freehand drawing state
-        self._fh_caster = None
-        self._fh_on_finished = None
-        self._fh_observers = []
-        self._fh_stroke = None                       # list of hit points while the button is down
-        self._fh_direction = None
-        # brush state (see "brush" section)
-        self._brush = None
+        self._flags = {}                             # level -> PolyData, see flag_meshes
+        self._flags_visible = True
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -112,8 +115,7 @@ class VolumeViewer3D(QWidget):
         self.header = PaneHeader("three_d", letters="")
         layout.addWidget(self.header)
 
-        self.status = QLabel(idle_message)
-        self.status.setWordWrap
+        self.status = QLabel(IDLE_MESSAGE)
         self.status.setStyleSheet(
             "background:#f4f4f4; color:#333; padding:4px; font-size:11px;"
         )
@@ -123,13 +125,14 @@ class VolumeViewer3D(QWidget):
         layout.addWidget(self.plotter.interactor, 1)
 
         self.plotter.set_background(BACKGROUND)
-       # self.plotter.add_axes()   --- not added
+        self.freehand = FreehandTool(self)
+        self.brush = BrushTool(self)
 
     def set_volume(self, volume) -> None:
         """Kept for API compatibility — the CT itself is not rendered."""
         self.ct_volume = volume
         self._reset_masks()
-        self._set_status(idle_message)
+        self.set_status(IDLE_MESSAGE)
         self._request_render()
 
     def set_masks(self, masks: dict, visible_keys) -> None:
@@ -148,11 +151,11 @@ class VolumeViewer3D(QWidget):
         if self._scene_ready and self.isVisible():
             self._safely(self._apply_visibility)      # incremental: no camera jump
         else:
-            self._request_render() 
+            self._request_render()
 
     def clear_mask(self) -> None:
         self._reset_masks()
-        self._set_status(idle_message)
+        self.set_status(IDLE_MESSAGE)
         self._request_render()
 
     clear_masks = clear_mask        # name used by QuadViewer.clear_masks
@@ -210,93 +213,56 @@ class VolumeViewer3D(QWidget):
         self._remove_plane_widget()
         self._redraw_resection()
 
-    # ------------------------------------------------------------ freehand
-    @property
-    def drawing(self) -> bool:
-        return bool(self._fh_observers)
+    # ------------------------------------------------------------ vessel flags
+    def show_vessel_flags(self, assessment=None) -> None:
+        """Highlight the branches affected by the cut (None = remove)."""
+        if assessment is None and not self._flags:
+            return
+        self._flags = {} if assessment is None else flag_meshes(assessment)
+        self._redraw_flags()
 
+    def set_vessel_flags_visible(self, visible: bool) -> None:
+        self._flags_visible = bool(visible)
+        self._redraw_flags()
+
+    def _redraw_flags(self) -> None:
+        if self._scene_ready and self.isVisible():
+            self._safely(self._draw_flags)
+        else:
+            self._request_render()
+
+    def _draw_flags(self, render: bool = True) -> None:
+        for level, color in LEVEL_COLORS.items():
+            name = f"vessel_flags_{level}"
+            self.remove_actor(name)
+            if level not in self._flags or not self._flags_visible or self._resection is None:
+                continue
+            actor = self.plotter.add_mesh(
+                self._flags[level], color=color, smooth_shading=True, ambient=0.45,
+                name=name, reset_camera=False, render=False, pickable=False)
+            # In front of the liver, which is opaque: only the depth test is
+            # shifted, the position is unchanged.
+            actor.mapper.SetResolveCoincidentTopologyToPolygonOffset()
+            actor.mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(0, FLAG_DEPTH_OFFSET)
+        if render:
+            self.plotter.render()
+
+    # ------------------------------------------------------------ mouse tools (one at a time)
     def start_freehand(self, caster, on_finished) -> None:
-        """Left-drag draws on the surface; right / middle / wheel still move the camera.
+        self.brush.stop()
+        self.freehand.start(caster, on_finished)
 
-        Every mouse position is turned into a camera ray and cast onto the
-        surface (caster.cast). On release, on_finished(points, view_direction)
-        is called with the hit points of the stroke.
-        """
-        self.stop_freehand()
-        self.stop_brush()
-        self._fh_caster, self._fh_on_finished = caster, on_finished
-        iren = self.plotter.iren.interactor
-        for event, handler in (("LeftButtonPressEvent", self._fh_press),
-                               ("MouseMoveEvent", self._fh_move),
-                               ("LeftButtonReleaseEvent", self._fh_release)):
-            tag = iren.AddObserver(event, handler, 10.0)    # before the camera style
-            self._fh_observers.append(tag)
-        self._set_status("Draw: hold the LEFT button and trace a closed loop on the liver. "
-                         "Right/middle button and wheel still move the camera.")
+    def start_brush(self, *args, **callbacks) -> None:
+        """See BrushTool.start."""
+        self.freehand.stop()
+        self.brush.start(*args, **callbacks)
 
-    def stop_freehand(self) -> None:
-        iren = self.plotter.iren.interactor
-        for tag in self._fh_observers:
-            iren.RemoveObserver(tag)
-        self._fh_observers = []
-        self._fh_stroke = None
-        self._remove_actor("freehand_stroke")
-        if self.status.text().startswith("Draw:"):
-            self._set_status("")
-
-    def _fh_consume(self, obj):
-        """Stop the event here, so the camera does not rotate while drawing."""
-        for tag in self._fh_observers:
-            command = obj.GetCommand(tag)
-            if command is not None:
-                command.SetAbortFlag(1)
-
-    def _fh_hit(self):
-        x, y = self.plotter.iren.interactor.GetEventPosition()
-        near, far = display_ray(self.plotter.renderer, x, y)
-        return self._fh_caster.cast(near, far)
-
-    def _fh_press(self, obj, _event):
-        self._fh_consume(obj)
-        self._fh_stroke = []
-        self._fh_direction = tuple(self.plotter.camera.GetDirectionOfProjection())
-        self._remove_actor("freehand_stroke")
-        self._fh_add(self._fh_hit())
-
-    def _fh_move(self, obj, _event):
-        if self._fh_stroke is None:
-            return                                   # not drawing: normal hover
-        self._fh_consume(obj)
-        self._fh_add(self._fh_hit())
-
-    def _fh_release(self, obj, _event):
-        if self._fh_stroke is None:
-            return
-        self._fh_consume(obj)
-        stroke, self._fh_stroke = self._fh_stroke, None
-        self._remove_actor("freehand_stroke")
-        if self._fh_on_finished is not None:
-            self._fh_on_finished(np.asarray(stroke, float).reshape(-1, 3), self._fh_direction)
-
-    def _fh_add(self, hit):
-        if hit is None:
-            return                                   # ray missed the liver
-        if self._fh_stroke and np.linalg.norm(hit - self._fh_stroke[-1]) < STROKE_MIN_STEP_MM:
-            return
-        self._fh_stroke.append(hit)
-        if len(self._fh_stroke) >= 2:
-            pts = np.asarray(self._fh_stroke) - CONTOUR_LIFT_MM * np.asarray(self._fh_direction)
-            self.plotter.add_mesh(
-                pv.lines_from_points(pts), color=STROKE_COLOR, line_width=4,
-                render_lines_as_tubes=True, name="freehand_stroke", lighting=False,
-                reset_camera=False, render=False, pickable=False)
-        self.plotter.render()
-
+    # ------------------------------------------------------------ freehand cut
     def show_contour(self, points=None, direction=None, valid=True) -> None:
         """Closed contour on the surface (None = remove)."""
-        self._remove_actor("freehand_contour")
+        self.remove_actor("freehand_contour")
         if points is not None and len(points) >= 2:
-            lift = 0.0 if direction is None else CONTOUR_LIFT_MM * np.asarray(direction)
+            lift = 0.0 if direction is None else LINE_LIFT_MM * np.asarray(direction)
             pts = np.asarray(points) - lift
             self.plotter.add_mesh(
                 pv.lines_from_points(np.vstack([pts, pts[:1]])),
@@ -306,7 +272,7 @@ class VolumeViewer3D(QWidget):
         self.plotter.render()
 
     def show_cut_surface(self, poly=None, opacity=0.55) -> None:
-        self._remove_actor("freehand_cut_surface")
+        self.remove_actor("freehand_cut_surface")
         if poly is not None and poly.GetNumberOfPoints():
             self.plotter.add_mesh(
                 pv.wrap(poly), color=CUT_SURFACE_COLOR, opacity=opacity,
@@ -316,241 +282,28 @@ class VolumeViewer3D(QWidget):
 
     def clear_cut_plane(self) -> None:
         self._cut_plane = None
-        self._remove_actor("cut_plane")
+        self.remove_actor("cut_plane")
         self.plotter.render()
-
-    # ------------------------------------------------------------ brush
-    @property
-    def brushing(self) -> bool:
-        return self._brush is not None
-
-    def start_brush(self, radius, depth, mode, on_stroke, on_radius=None, on_depth=None):
-        """3D brush: left-drag cuts/restores, wheel = radius, Ctrl+wheel = depth.
-
-        Picking uses vtkCellPicker on the displayed remnant (and, in restore
-        mode, the removed part). on_stroke(points, directions) is called on
-        release with the picked points and the viewing ray of each.
-        """
-        self.stop_freehand()
-        self.stop_brush()
-        picker = vtk.vtkCellPicker()
-        picker.SetTolerance(0.0005)
-        picker.PickFromListOn()
-        self._brush = dict(radius=float(radius), depth=float(depth), mode=mode,
-                           on_stroke=on_stroke, on_radius=on_radius, on_depth=on_depth,
-                           picker=picker, locators={}, observers=[], pressing=False,
-                           points=[], dirs=[], last_hit=None)
-        iren = self.plotter.iren.interactor
-        for event, handler in (("LeftButtonPressEvent", self._br_press),
-                               ("MouseMoveEvent", self._br_move),
-                               ("LeftButtonReleaseEvent", self._br_release),
-                               ("MouseWheelForwardEvent", self._br_wheel),
-                               ("MouseWheelBackwardEvent", self._br_wheel),
-                               ("LeaveEvent", self._br_leave)):
-            self._brush["observers"].append(iren.AddObserver(event, handler, 10.0))
-        self._set_status("Brush: LEFT-drag cuts · wheel = radius · Ctrl+wheel = depth · "
-                         "Ctrl+Z = undo · right/middle button moves the camera")
-
-    def set_brush(self, radius=None, depth=None, mode=None) -> None:
-        b = self._brush
-        if b is None:
-            return
-        if radius is not None:
-            b["radius"] = float(np.clip(radius, BRUSH_MIN_MM, BRUSH_MAX_MM))
-        if depth is not None:
-            b["depth"] = float(np.clip(depth, 0.0, DEPTH_MAX_MM))
-        if mode is not None:
-            b["mode"] = mode
-        self._br_update_cursor(b["last_hit"])
-        self.plotter.render()
-
-    def stop_brush(self) -> None:
-        if self._brush is None:
-            return
-        iren = self.plotter.iren.interactor
-        for tag in self._brush["observers"]:
-            iren.RemoveObserver(tag)
-        self._brush = None
-        for name in ("brush_cursor", "brush_depth", "brush_trail"):
-            self._remove_actor(name)
-        if self.status.text().startswith("Brush:"):
-            self._set_status("")
-        self.plotter.render()
-
-    def _br_consume(self, obj):
-        for tag in self._brush["observers"]:
-            command = obj.GetCommand(tag)
-            if command is not None:
-                command.SetAbortFlag(1)
-
-    def _br_targets(self):
-        names = ["resection_retained"]
-        if self._brush["mode"] == "restore":
-            names.append("resection_removed")       # paint back onto the removed part
-        return [self.plotter.actors[n] for n in names if n in self.plotter.actors]
-
-    def brush_pick(self, x, y):
-        """vtkCellPicker at display (x, y) -> (point, ray direction) or None."""
-        b = self._brush
-        picker = b["picker"]
-        picker.InitializePickList()
-        datasets = {}
-        for actor in self._br_targets():
-            picker.AddPickList(actor)
-            ds = actor.GetMapper().GetInput()
-            datasets[id(ds)] = ds
-        # one cell locator per displayed mesh (rebuilt only when the mesh changes)
-        if set(b["locators"]) != set(datasets):
-            picker.RemoveAllLocators()
-            b["locators"] = {}
-            for key, ds in datasets.items():
-                loc = vtk.vtkStaticCellLocator()
-                loc.SetDataSet(ds)
-                loc.BuildLocator()
-                picker.AddLocator(loc)
-                b["locators"][key] = loc
-        if not datasets or not picker.Pick(float(x), float(y), 0.0, self.plotter.renderer):
-            return None
-        if picker.GetCellId() < 0:
-            return None
-        point = np.asarray(picker.GetPickPosition(), float)
-        cam = self.plotter.camera
-        if cam.GetParallelProjection():
-            direction = np.asarray(cam.GetDirectionOfProjection(), float)
-        else:
-            direction = point - np.asarray(cam.GetPosition(), float)
-        return point, direction / np.linalg.norm(direction)
-
-    def _br_hit(self):
-        x, y = self.plotter.iren.interactor.GetEventPosition()
-        return self.brush_pick(x, y)
-
-    def _br_update_cursor(self, hit):
-        b = self._brush
-        cursor = self.plotter.actors.get("brush_cursor")
-        if cursor is None:
-            cursor = self.plotter.add_mesh(
-                pv.Sphere(radius=1.0, theta_resolution=24, phi_resolution=16),
-                color=BRUSH_COLORS[b["mode"]], opacity=0.35, name="brush_cursor",
-                pickable=False, reset_camera=False, render=False, lighting=True)
-            line = pv.Line((0, 0, 0), (0, 0, 1))
-            self._brush_line = line
-            self.plotter.add_mesh(line, color=BRUSH_COLORS[b["mode"]], line_width=3,
-                                  name="brush_depth", pickable=False, reset_camera=False,
-                                  render=False, lighting=False)
-        depth_actor = self.plotter.actors.get("brush_depth")
-        color = pv.Color(BRUSH_COLORS[b["mode"]]).float_rgb
-        for actor in (cursor, depth_actor):
-            if actor is not None:
-                actor.GetProperty().SetColor(color)
-                actor.SetVisibility(hit is not None)
-        if hit is None:
-            return
-        point, direction = hit
-        cursor.SetPosition(*point)
-        cursor.SetScale(b["radius"])
-        self._brush_line.points = np.array([point, point + b["depth"] * direction])
-        self._brush_line.Modified()
-
-    def _br_update_trail(self):
-        b = self._brush
-        self._remove_actor("brush_trail")
-        if b["points"]:
-            pts = np.asarray(b["points"])
-            trail = pv.PolyData(pts).glyph(
-                geom=pv.Sphere(radius=b["radius"], theta_resolution=12, phi_resolution=8),
-                scale=False, orient=False)
-            self.plotter.add_mesh(trail, color=BRUSH_COLORS[b["mode"]], opacity=0.25,
-                                  name="brush_trail", pickable=False, reset_camera=False,
-                                  render=False)
-
-    def _br_add_sample(self, hit):
-        b = self._brush
-        point, direction = hit
-        if b["points"] and np.linalg.norm(point - b["points"][-1]) < 0.25 * b["radius"]:
-            return
-        b["points"].append(point)
-        b["dirs"].append(direction)
-        self._br_update_trail()
-
-    def _br_move(self, obj, _event):
-        b = self._brush
-        if b is None:
-            return
-        hit = self._br_hit()
-        b["last_hit"] = hit
-        if b["pressing"]:
-            self._br_consume(obj)
-            if hit is not None:
-                self._br_add_sample(hit)
-        self._br_update_cursor(hit)
-        self.plotter.render()
-
-    def _br_press(self, obj, _event):
-        b = self._brush
-        self._br_consume(obj)
-        b["pressing"], b["points"], b["dirs"] = True, [], []
-        hit = self._br_hit()
-        b["last_hit"] = hit
-        if hit is not None:
-            self._br_add_sample(hit)
-        self._br_update_cursor(hit)
-        self.plotter.render()
-
-    def _br_release(self, obj, _event):
-        b = self._brush
-        if not b["pressing"]:
-            return
-        self._br_consume(obj)
-        b["pressing"] = False
-        points, dirs = b["points"], b["dirs"]
-        b["points"], b["dirs"] = [], []
-        if points:
-            b["on_stroke"](np.asarray(points), np.asarray(dirs))
-        if self._brush is not None:                   # callback may have stopped the brush
-            self._remove_actor("brush_trail")
-            self._br_update_cursor(self._br_hit())
-            self.plotter.render()
-
-    def _br_wheel(self, obj, event):
-        b = self._brush
-        self._br_consume(obj)
-        factor = WHEEL_FACTOR if event == "MouseWheelForwardEvent" else 1.0 / WHEEL_FACTOR
-        # values are rounded to 0.1 mm so the cursor, the spin boxes and the
-        # stroke all use exactly the same size
-        if obj.GetControlKey():
-            step = max(abs(b["depth"] * (factor - 1.0)), 1.0)
-            self.set_brush(depth=round(b["depth"] + (step if factor > 1 else -step), 1))
-            if b["on_depth"]:
-                b["on_depth"](b["depth"])
-        else:
-            self.set_brush(radius=round(b["radius"] * factor, 1))
-            if b["on_radius"]:
-                b["on_radius"](b["radius"])
-
-    def _br_leave(self, _obj, _event):
-        if self._brush is not None:
-            self._brush["last_hit"] = None
-            self._br_update_cursor(None)
-            self.plotter.render()
 
     def clear_resection(self) -> None:
-        self.stop_brush()
-        self.stop_freehand()
+        self.brush.stop()
+        self.freehand.stop()
         for name in ("freehand_contour", "freehand_cut_surface"):
-            self._remove_actor(name)
+            self.remove_actor(name)
         self._resection = None
         self._cut_plane = None
         self._widget_callback = None
         self._remove_plane_widget()
-        for name in ("resection_retained", "resection_removed", "cut_plane"):
-            self._remove_actor(name)
+        self._flags = {}
+        for name in ("resection_retained", "resection_removed", "cut_plane",
+                     *(f"vessel_flags_{level}" for level in LEVEL_COLORS)):
+            self.remove_actor(name)
         if self._scene_ready:
             self._safely(self._apply_visibility)    # brings the whole liver back
         else:
             self._request_render()
 
-    def _remove_actor(self, name: str) -> None:
+    def remove_actor(self, name: str) -> None:
         try:
             self.plotter.remove_actor(name, render=False)
         except Exception:
@@ -561,7 +314,7 @@ class VolumeViewer3D(QWidget):
             try:
                 self.plotter.clear_plane_widgets()
             except Exception as err:
-                print(f"[3D] Could not remove plane widget: {err}")
+                logger.warning("Could not remove the plane widget: %s", err)
             self._plane_widget = None
 
     def _ensure_plane_widget(self) -> None:
@@ -600,7 +353,7 @@ class VolumeViewer3D(QWidget):
         self._apply_visibility(render=False)        # hides the uncut liver
         for part, mesh in self._resection.items():
             name = f"resection_{part}"
-            self._remove_actor(name)
+            self.remove_actor(name)
             if not self._part_visible[part] or mesh.n_points == 0:
                 continue
             kwargs = dict(color=RESECTION_COLORS[part])
@@ -614,7 +367,7 @@ class VolumeViewer3D(QWidget):
                 name=name, reset_camera=False, render=False, **kwargs,
             )
 
-        self._remove_actor("cut_plane")
+        self.remove_actor("cut_plane")
         if self._cut_plane is not None and self._plane_visible and self._plane_widget is None:
             origin, normal, size = self._cut_plane
             self.plotter.add_mesh(
@@ -624,16 +377,17 @@ class VolumeViewer3D(QWidget):
             )
         if render:
             self.plotter.render()
+
     def shutdown(self) -> None:
         try:
             self.plotter.close()
         except Exception as err:
-            print(f"[3D] Plotter close failed: {err}")
- 
+            logger.warning("Closing the 3D view failed: %s", err)
+
     def closeEvent(self, event) -> None:
         self.shutdown()
         super().closeEvent(event)
- 
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         if self._dirty:
@@ -644,11 +398,11 @@ class VolumeViewer3D(QWidget):
         self.masks = {}
         self.visible = set()
         self._meshes.clear()
- 
-    def _set_status(self, text: str) -> None:
+
+    def set_status(self, text: str) -> None:
         self.status.setText(text)
         self.status.setVisible(bool(text))
- 
+
     def _request_render(self) -> None:
         if not self.isVisible():
             self._dirty = True            # rendered later from showEvent
@@ -657,14 +411,14 @@ class VolumeViewer3D(QWidget):
         if not getattr(self, "_render_queued", False):
             self._render_queued = True
             QTimer.singleShot(0, self.update_display)
- 
+
     def _safely(self, func) -> None:
         try:
             func()
         except Exception as err:
-            traceback.print_exc()
-            self._set_status(f"3D rendering failed: {type(err).__name__}: {err}")
- 
+            logger.exception("3D rendering failed")
+            self.set_status(f"3D rendering failed: {type(err).__name__}: {err}")
+
     def _get_mesh(self, key: str):
         """Build a structure's mesh on first use, then reuse it."""
         if key not in self._meshes:
@@ -686,20 +440,21 @@ class VolumeViewer3D(QWidget):
         self.plotter.add_axes()
         self._scene_ready = False
         self.plotter.render()
+
     def update_display(self) -> None:
         """Full rebuild: new volume or new set of masks."""
         self._render_queued = False
         self._safely(self._rebuild_scene)
- 
+
     def _rebuild_scene(self) -> None:
         self._clear_scene()
         if self.ct_volume is None or not self.masks:
             return
- 
+
         # Stable bounds from ALL masks (cheap, no meshing) so the box and the
         # camera don't move when structures are toggled.
         all_bounds = [
-            b for b in (mask_bounds_mm(m.voxel_data, m.spacing_xyz, m.origin, m.direction)
+            b for b in (mask_world_bounds(m.voxel_data, m.spacing_xyz, m.origin, m.direction)
                         for m in self.masks.values()) if b is not None
         ]
         empty_labels = [
@@ -707,16 +462,16 @@ class VolumeViewer3D(QWidget):
             if not m.voxel_data.any()
         ]
         if not all_bounds:
-            self._set_status("3D: all masks are empty (nothing was found).")
+            self.set_status("3D: all masks are empty (nothing was found).")
             return
- 
+
         xmin = min(b[0] for b in all_bounds) - BOX_PADDING
         xmax = max(b[1] for b in all_bounds) + BOX_PADDING
         ymin = min(b[2] for b in all_bounds) - BOX_PADDING
         ymax = max(b[3] for b in all_bounds) + BOX_PADDING
         zmin = min(b[4] for b in all_bounds) - BOX_PADDING
         zmax = max(b[5] for b in all_bounds) + BOX_PADDING
- 
+
         self.plotter.add_mesh(
             pv.Box(bounds=(xmin, xmax, ymin, ymax, zmin, zmax)),
             style="wireframe", color=BOX_COLOR, line_width=BOX_LINE_WIDTH,
@@ -724,7 +479,7 @@ class VolumeViewer3D(QWidget):
         )
         self._add_orientation_labels(xmin, xmax, ymin, ymax, zmin, zmax)
         self._apply_visibility(render=False)
- 
+
         # Camera: from the front (anterior = -Y), a little left and above.
         center = np.array([(xmin + xmax) / 2, (ymin + ymax) / 2, (zmin + zmax) / 2])
         dist = 2.2 * max(xmax - xmin, ymax - ymin, zmax - zmin)
@@ -738,12 +493,14 @@ class VolumeViewer3D(QWidget):
             self._plane_widget = None             # plotter.clear() dropped it
             self._ensure_plane_widget()
             self._draw_resection(render=False)
+            self._draw_flags(render=False)
         self.plotter.reset_camera_clipping_range()
         self.plotter.render()
 
-        self._set_status(
+        self.set_status(
             "Not found: " + ", ".join(empty_labels) if empty_labels else ""
         )
+
     def _add_orientation_labels(self, xmin, xmax, ymin, ymax, zmin, zmax) -> None:
         cx, cy, cz = (xmin + xmax) / 2, (ymin + ymax) / 2, (zmin + zmax) / 2
         off = LABEL_OFFSET
@@ -762,13 +519,13 @@ class VolumeViewer3D(QWidget):
                 name="orientation_labels", render=False,
             )
         except Exception as err:
-            print(f"[3D] Orientation labels skipped: {err}")
- 
+            logger.warning("Orientation labels skipped: %s", err)
+
     def _apply_visibility(self, render: bool = True) -> None:
         """Add/remove actors to match `self.visible`. Does not touch the camera."""
         shown = [k for k in self.visible if self.masks[k].voxel_data.any()]
         others_shown = any(k != "liver" for k in shown)
- 
+
         if self._resection is not None:
             shown = [k for k in shown if k != "liver"]   # replaced by the cut parts
             others_shown = False

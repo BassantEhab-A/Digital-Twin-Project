@@ -10,7 +10,11 @@ For every loaded vessel mask (hepatic vessels, portal/splenic vein, IVC):
     This does not depend on the angle of the cut or on voxel anisotropy.
   * newly disconnected vessel: vessel volume that, after removing the
     resected voxels, is no longer connected to the largest vessel piece,
-    minus what was already disconnected before the cut (segmentation gaps)
+    minus what was already disconnected before the cut (segmentation gaps).
+    Hepatic veins are several separate trees, so for them the test is whether
+    a vessel still reaches a hepatic root (its junction with the IVC).
+
+Expert masks replace the TotalSegmentator ones, see select_vessels().
 
 For the tumour: removed vs remaining volume, and the smallest distance
 from removed tumour to the remnant (resection margin).
@@ -22,9 +26,44 @@ from __future__ import annotations
 import numpy as np
 import SimpleITK as sitk
 
-from src.mesh_module.surface import index_to_world_matrix, mask_bbox
+from src.core.geometry import index_to_world_matrix, mask_bbox
 
 VESSEL_KEYS = ("liver_vessels", "portal_vein_and_splenic_vein", "inferior_vena_cava")
+EXPERT_KEYS = ("portal_vein", "hepatic_vein")
+
+
+def select_vessels(masks: dict, import_report: dict | None = None):
+    """Choose the vessel masks to analyse so that no vessel is counted twice.
+
+    'liver_vessels' holds portal AND hepatic branches in one mask, so it is
+    used only when there is no expert mask at all. Returns (vessel masks,
+    flow status); a missing mask means UNKNOWN, never "no vessel".
+    """
+    usable = {k: m for k, m in masks.items()
+              if k in VESSEL_KEYS + EXPERT_KEYS and m is not None and m.voxel_data.any()}
+    expert = [k for k in EXPERT_KEYS if k in usable]
+    keys = list(expert)
+    if not expert:
+        keys = [k for k in VESSEL_KEYS if k in usable]
+    else:
+        if "portal_vein" not in expert and "portal_vein_and_splenic_vein" in usable:
+            keys.append("portal_vein_and_splenic_vein")
+        if "inferior_vena_cava" in usable:
+            keys.append("inferior_vena_cava")
+
+    portal = next((k for k in ("portal_vein", "portal_vein_and_splenic_vein") if k in keys), None)
+    inflow = (dict(status="AVAILABLE", source=portal) if portal
+              else dict(status="UNKNOWN", reason="No portal vein mask."))
+    if "hepatic_vein" in keys:
+        outflow = dict(status="AVAILABLE", source="hepatic_vein")
+    elif "liver_vessels" in keys:
+        outflow = dict(status="UNKNOWN", reason="'liver_vessels' does not separate hepatic "
+                                                "veins from portal branches.")
+    else:
+        reported = (import_report or {}).get("hepatic_outflow", {})
+        outflow = dict(status="UNKNOWN",
+                       reason=reported.get("reason") or "No hepatic vein mask.")
+    return {k: usable[k] for k in keys}, dict(portal_inflow=inflow, hepatic_outflow=outflow)
 
 
 def _components(binary):
@@ -38,6 +77,15 @@ def _outside_largest(binary) -> int:
         return 0
     _, sizes = _components(binary)
     return int(sizes[1:].sum())
+
+
+def _without_root(vessel, roots) -> int:
+    """Vessel voxels that are not connected to any root voxel."""
+    if not vessel.any():
+        return 0
+    labels, sizes = _components(vessel)
+    rooted = np.unique(labels[roots & vessel])
+    return int(sizes.sum() - sizes[rooted - 1].sum())
 
 
 def _local_calibre(points, centre, spacing, voxel_mm3, start_radius=8.0, max_radius=80.0):
@@ -85,8 +133,11 @@ def cut_interface(removed, remnant) -> np.ndarray:
 
 
 def analyze_vessels(removed_mask, remnant_mask, vessel_masks: dict, tumor_volume=None,
-                    min_site_voxels: int = 3) -> dict:
-    """Vascular + tumour analysis. Masks must be on the same grid."""
+                    min_site_voxels: int = 3, roots: dict | None = None) -> dict:
+    """Vascular + tumour analysis. Masks must be on the same grid.
+
+    roots : {vessel key: label volume, 1..n = the voxels of each root}
+    """
     removed = np.asarray(removed_mask.voxel_data) > 0
     remnant = np.asarray(remnant_mask.voxel_data) > 0
     shape = removed.shape
@@ -143,8 +194,19 @@ def analyze_vessels(removed_mask, remnant_mask, vessel_masks: dict, tumor_volume
         info["transections"] = sites
         info["n_transections"] = len(sites)
         info["largest_transection_mm"] = sites[0]["diameter_mm"] if sites else 0.0
-        before = _outside_largest(v)
-        after = _outside_largest(v & ~rem_c)
+        root = (roots or {}).get(key)
+        if root is not None and root.voxel_data.shape == shape and root.voxel_data.any():
+            # whole vessel, not the crop: it may leave the liver before its root
+            box = mask_bbox(v_full)
+            whole = np.s_[box[0]:box[1] + 1, box[2]:box[3] + 1, box[4]:box[5] + 1]
+            tree, label, gone = v_full[whole], root.voxel_data[whole], removed[whole]
+            before = _without_root(tree, label > 0)
+            after = _without_root(tree & ~gone, label > 0)
+            info["roots_total"] = int(np.unique(label[label > 0]).size)
+            info["roots_remaining"] = int(np.unique(label[(label > 0) & ~gone]).size)
+        else:
+            before = _outside_largest(v)
+            after = _outside_largest(v & ~rem_c)
         info["newly_disconnected_ml"] = max(after - before, 0) * voxel_ml
         vessels[key] = info
 

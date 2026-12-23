@@ -24,7 +24,7 @@ import numpy as np
 import vtk
 from vtk.util import numpy_support
 
-from src.mesh_module.surface import index_to_world_matrix, mask_bbox
+from src.core.geometry import geometry_differences, index_to_world_matrix, mask_bbox
 
 
 @dataclass(frozen=True)
@@ -142,18 +142,17 @@ def _signed_volume_and_centroid(pts, tris):
     return vol, centroid
 
 
-def compare_headers(mask_volume, ct_volume, tol: Tolerances) -> list:
-    """List of human-readable differences between mask and CT geometry."""
-    problems = []
-    if mask_volume.voxel_data.shape != ct_volume.voxel_data.shape:
-        problems.append(f"shape {mask_volume.voxel_data.shape} != {ct_volume.voxel_data.shape}")
-    for name, t in (("spacing", tol.header_mm), ("origin", tol.header_mm),
-                    ("direction", tol.header_direction)):
-        m = np.asarray(getattr(mask_volume, name), float)
-        c = np.asarray(getattr(ct_volume, name), float)
-        if m.shape != c.shape or np.max(np.abs(m - c)) > t:
-            problems.append(f"{name} {tuple(np.round(m, 4))} != {tuple(np.round(c, 4))}")
-    return problems
+def mesh_is_closed(poly) -> bool:
+    return (poly.GetNumberOfCells() > 0
+            and _count_feature_edges(poly, True, False) == 0
+            and _count_feature_edges(poly, False, True) == 0)
+
+
+def mesh_volume_ml(poly) -> float:
+    if poly is None or poly.GetNumberOfCells() == 0:
+        return 0.0
+    v, _ = _signed_volume_and_centroid(_points(poly), _triangles(poly))
+    return v / 1000.0
 
 
 # ------------------------------------------------------------- validate
@@ -206,7 +205,8 @@ def validate_surface(poly, mask_volume, ct_volume=None,
     report.checks["volume_matches"] = abs(report.volume_rel_diff) <= tol.volume_rel
 
     # ---------------------------------------------------- header vs CT
-    report.header_mismatches = compare_headers(mask_volume, ct_volume, tol)
+    report.header_mismatches = geometry_differences(
+        mask_volume, ct_volume, tol.header_mm, tol.header_direction)
     report.checks["header_matches_ct"] = not report.header_mismatches
 
     # ---------------------------------------------------- vertices on the CT grid

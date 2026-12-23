@@ -96,7 +96,10 @@ def test_controls_round_trip(preset, liver):
 def test_safety_levels():
     assert assess_remnant(0.20, 25).level == "unsafe"
     assert assess_remnant(0.27, 25).level == "borderline"
-    assert assess_remnant(0.45, 25).level == "safe"
+    assert assess_remnant(0.45, 25, "EXPECTED").level == "safe"
+    for vessels in (None, "UNKNOWN", "WARNING", "CRITICAL"):         # volume is not enough
+        safety = assess_remnant(0.45, 25, vessels)
+        assert safety.level == "volume_only" and "SAFE" not in safety.message
     assert assess_remnant(0.35, 40).level == "unsafe"
 
 

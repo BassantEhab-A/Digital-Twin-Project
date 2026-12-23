@@ -30,6 +30,8 @@ import SimpleITK as sitk
 import vtk
 from vtkmodules.util import numpy_support
 
+from src.core.geometry import index_to_world_matrix, mask_bbox
+
 
 @dataclass(frozen=True)
 class SurfaceOptions:
@@ -47,54 +49,24 @@ class SurfaceOptions:
     decimation: float = 0.0
 
 
-# ---------------------------------------------------------------- geometry
-def index_to_world_matrix(spacing_xyz, origin_xyz, direction) -> np.ndarray:
-    """4x4 matrix mapping continuous voxel index (i, j, k, 1) -> patient mm."""
-    d = np.asarray(direction, dtype=float).reshape(3, 3)
-    s = np.diag(np.asarray(spacing_xyz, dtype=float))
-    m = np.eye(4)
-    m[:3, :3] = d @ s
-    m[:3, 3] = np.asarray(origin_xyz, dtype=float)
-    return m
-
-
-def mask_bbox(binary: np.ndarray):
-    """Inclusive voxel bounding box (z0, z1, y0, y1, x0, x1), or None if empty."""
-    if not np.any(binary):
-        return None
-    zs = np.flatnonzero(binary.any(axis=(1, 2)))
-    ys = np.flatnonzero(binary.any(axis=(0, 2)))
-    xs = np.flatnonzero(binary.any(axis=(0, 1)))
-    return (int(zs[0]), int(zs[-1]), int(ys[0]), int(ys[-1]), int(xs[0]), int(xs[-1]))
-
-
-def mask_world_bounds(mask_zyx, spacing_xyz, origin_xyz, direction):
-    """(xmin, xmax, ymin, ymax, zmin, zmax) in mm of the mask's voxel *edges*.
-
-    This is where an iso-0.5 surface of the mask lies. Works for any
-    direction matrix (the 8 corners of the index box are transformed).
-    """
-    box = mask_bbox(np.asarray(mask_zyx) > 0)
-    if box is None:
-        return None
-    z0, z1, y0, y1, x0, x1 = box
-    corners = np.array(
-        [[i, j, k, 1.0]
-         for i in (x0 - 0.5, x1 + 0.5)
-         for j in (y0 - 0.5, y1 + 0.5)
-         for k in (z0 - 0.5, z1 + 0.5)]
-    )
-    world = (index_to_world_matrix(spacing_xyz, origin_xyz, direction) @ corners.T).T[:, :3]
-    lo, hi = world.min(axis=0), world.max(axis=0)
-    return (lo[0], hi[0], lo[1], hi[1], lo[2], hi[2])
-
-
+# ---------------------------------------------------------------- helpers
 def _vtk_matrix(m: np.ndarray) -> vtk.vtkMatrix4x4:
     out = vtk.vtkMatrix4x4()
     for r in range(4):
         for c in range(4):
             out.SetElement(r, c, float(m[r, c]))
     return out
+
+
+def transform_polydata(poly, matrix4) -> vtk.vtkPolyData:
+    """Apply a 4x4 matrix to every point of a mesh."""
+    transform = vtk.vtkTransform()
+    transform.SetMatrix(_vtk_matrix(matrix4))
+    apply = vtk.vtkTransformPolyDataFilter()
+    apply.SetInputData(poly)
+    apply.SetTransform(transform)
+    apply.Update()
+    return apply.GetOutput()
 
 
 def largest_component(mask_zyx) -> np.ndarray:

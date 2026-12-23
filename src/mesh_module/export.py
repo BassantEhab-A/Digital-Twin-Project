@@ -1,11 +1,10 @@
 """Build, validate and save the meshes of a case (no Qt)."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
-from src.core.stuctures import STRUCTURE_BY_KEY
-from dataclasses import replace
-
+from src.core.structures import STRUCTURE_BY_KEY
 from src.mesh_module.surface import (SurfaceOptions, build_surface_from_volume,
                                      prepare_mask_volume, save_surface)
 from src.mesh_module.validation import validate_surface

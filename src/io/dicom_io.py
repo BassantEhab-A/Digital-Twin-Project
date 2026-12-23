@@ -2,26 +2,46 @@
 DICOM loader with recursive series discovery and metadata extraction.
 """
 
-import traceback
-import SimpleITK as sitk
+import logging
 from pathlib import Path
 
+import SimpleITK as sitk
+
 from src.core.medical_volume import MedicalVolume
+
+logger = logging.getLogger(__name__)
+
+
+# 3D-IRCADb folders that hold label images and masks, never the CT itself.
+NOT_A_CT = {"labelled_dicom", "masks_dicom"}
+
+
+def _has_series(folder):
+    return bool(sitk.ImageSeriesReader.GetGDCMSeriesIDs(str(folder)))
 
 
 def _find_series_directory(folder_path):
     """Return the directory that actually contains a DICOM series."""
     folder_path = Path(folder_path)
 
-    if sitk.ImageSeriesReader.GetGDCMSeriesIDs(str(folder_path)):
+    if _has_series(folder_path):
         return folder_path
 
-    for subfolder in sorted(folder_path.rglob("*")):
-        if subfolder.is_dir():
-            if sitk.ImageSeriesReader.GetGDCMSeriesIDs(str(subfolder)):
-                return subfolder
+    subfolders = [p for p in sorted(folder_path.rglob("*"))
+                  if p.is_dir()
+                  and not NOT_A_CT.intersection(
+                      part.lower() for part in p.relative_to(folder_path).parts)]
 
-    return None
+    # 3D-IRCADb: the CT is in PATIENT_DICOM.
+    patients = [p for p in subfolders if p.name.lower() == "patient_dicom" and _has_series(p)]
+    if len(patients) > 1:
+        raise ValueError(
+            f"{folder_path} contains {len(patients)} patients. "
+            "Select the folder of one case (e.g. 3Dircadb1.1)."
+        )
+    if patients:
+        return patients[0]
+    return next((p for p in subfolders if _has_series(p)), None)
 
 
 def _read_metadata(dicom_names):
@@ -45,14 +65,12 @@ def _read_metadata(dicom_names):
             value = getattr(ds, tag, "")
             metadata[tag] = str(value) if value is not None else ""
     except Exception as error:
-        print(f"[load_dicom] Metadata read failed: {error}")
+        logger.warning("DICOM metadata could not be read: %s", error)
 
     return metadata
 
 
 def load_dicom(folder_path):
-    print(f"[load_dicom] Looking for DICOM series in: {folder_path}")
-
     series_directory = _find_series_directory(folder_path)
 
     if series_directory is None:
@@ -61,8 +79,6 @@ def load_dicom(folder_path):
             "Make sure you selected the folder that directly contains "
             "the DICOM slice files (e.g., image_0, image_1, ...)."
         )
-
-    print(f"[load_dicom] Found series in: {series_directory}")
 
     reader = sitk.ImageSeriesReader()
     series_ids = reader.GetGDCMSeriesIDs(str(series_directory))
@@ -75,29 +91,21 @@ def load_dicom(folder_path):
     dicom_names = reader.GetGDCMSeriesFileNames(
         str(series_directory), series_ids[0]
     )
-    print(f"[load_dicom] {len(dicom_names)} slices in series")
+    logger.info("Loading %d DICOM slices from %s", len(dicom_names), series_directory)
 
     metadata = _read_metadata(dicom_names)
 
     reader.SetFileNames(dicom_names)
 
-    try:
-        image = reader.Execute()
-    except Exception:
-        print("[load_dicom] SimpleITK failed to read the series:")
-        traceback.print_exc()
-        raise
-
-    print(f"[load_dicom] Loaded image. Size: {image.GetSize()}")
-    print(f"[load_dicom] Pixel type: {image.GetPixelIDTypeAsString()}")
+    image = reader.Execute()
 
     spacing = image.GetSpacing()
     origin = image.GetOrigin()
     direction = image.GetDirection()
 
     voxel_data = sitk.GetArrayFromImage(image)
-    print(f"[load_dicom] Array shape: {voxel_data.shape}, "
-          f"memory: {voxel_data.nbytes / (1024 ** 2):.1f} MB")
+    logger.info("CT array (Z,Y,X) %s, %s, %.1f MB", voxel_data.shape,
+                image.GetPixelIDTypeAsString(), voxel_data.nbytes / 1024 ** 2)
 
     del image
 

@@ -1,14 +1,16 @@
 """
 2x2 quad layout: Axial | Sagittal over Coronal | 3D.
- 
+
 Synchronizes the crosshair across the three 2D panes and pushes
 volume / mask updates to all four panes.
- 
+
 Masks are now a dict {structure key: MedicalVolume}; which of them are drawn
 is controlled with a set of visible keys.
 """
 
 from __future__ import annotations
+
+import logging
 
 import numpy as np
 
@@ -22,6 +24,8 @@ from src.gui.viewer.slice_viewer import (
     PLANE_SAGITTAL,
 )
 from src.gui.viewer.viewer_3d import VolumeViewer3D
+
+logger = logging.getLogger(__name__)
 
 
 class QuadViewer(QWidget):
@@ -40,7 +44,7 @@ class QuadViewer(QWidget):
         self.ct_volume = None
         self.mask_volume = None
         self.masks = {}
-        self.visible_keys = set()  
+        self.visible_keys = set()
         self.extra_overlays = {}     # e.g. {"resection_removed": MedicalVolume}
         self.crosshair = (0, 0, 0)
 
@@ -53,8 +57,8 @@ class QuadViewer(QWidget):
     @property
     def _slice_views(self):
         return (self.axial_view, self.sagittal_view, self.coronal_view)
-    
-    
+
+
     def _build_ui(self) -> None:
         self.axial_view = SliceView(PLANE_AXIAL)
         self.sagittal_view = SliceView(PLANE_SAGITTAL)
@@ -72,11 +76,6 @@ class QuadViewer(QWidget):
         layout.addWidget(self.sagittal_view, 0, 1)
         layout.addWidget(self.coronal_view,  1, 0)
         layout.addWidget(self.view_3d,       1, 1)
-        # layout.setRowStretch(0, 1)
-        # layout.setRowStretch(1, 1)
-        # layout.setColumnStretch(0, 1)
-        # layout.setColumnStretch(1, 1)
-
         for row in (0, 1):
             layout.setRowStretch(row, 1)
         for col in (0, 1):
@@ -109,10 +108,10 @@ class QuadViewer(QWidget):
                 self.ct_volume is not None
                 and mask.voxel_data.shape != self.ct_volume.voxel_data.shape
             ):
-                print(f"[QuadViewer] '{key}' does not match the CT - skipped.")
+                logger.warning("Mask '%s' does not match the CT - skipped.", key)
                 continue
             valid[key] = mask
- 
+
         self.masks = valid
         self.visible_keys = set(visible_keys) & set(valid)
         self._push_slice_masks()
@@ -131,7 +130,7 @@ class QuadViewer(QWidget):
         visible = self.visible_keys | set(self.extra_overlays)
         for view in self._slice_views:
             view.set_masks(masks, visible)
- 
+
     def set_mask_visible(self, key: str, visible: bool) -> None:
         if key not in self.masks:
             return
@@ -168,11 +167,12 @@ class QuadViewer(QWidget):
     def set_overlay_text(self, text: str) -> None:
         for view in (self.axial_view, self.sagittal_view, self.coronal_view):
             view.set_overlay_text(text)
+
     def shutdown(self) -> None:
         """Release the VTK render window. Call from MainWindow.closeEvent:
         Qt does not call closeEvent on child widgets when the window closes."""
         self.view_3d.shutdown()
- 
+
     # ------------------------------------------------------------- private
     def _push_window(self) -> None:
         for view in (self.axial_view, self.sagittal_view, self.coronal_view):

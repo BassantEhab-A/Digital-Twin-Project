@@ -26,8 +26,9 @@ from dataclasses import dataclass, field
 import numpy as np
 import vtk
 
-from src.mesh_module.surface import index_to_world_matrix
-from src.mesh_module.validation import _count_feature_edges, _points, _signed_volume_and_centroid, _triangles
+from src.core.geometry import index_to_world_matrix
+from src.mesh_module.validation import mesh_is_closed, mesh_volume_ml
+from src.resection_module.split import box_surface, split_and_validate
 
 CAP_LABEL_ARRAY = "Labels"
 
@@ -130,13 +131,15 @@ def clip_closed_surface(poly: vtk.vtkPolyData, plane: CutPlane) -> vtk.vtkPolyDa
     return out
 
 
-def _mesh_stats(poly):
-    if poly.GetNumberOfPoints() == 0 or poly.GetNumberOfCells() == 0:
-        return 0.0, True
-    volume, _ = _signed_volume_and_centroid(_points(poly), _triangles(poly))
-    closed = (_count_feature_edges(poly, True, False) == 0
-              and _count_feature_edges(poly, False, True) == 0)
-    return abs(volume) / 1000.0, closed
+def closed_or_empty(poly) -> bool:
+    """A part that does not exist (nothing removed, or nothing left) has no hole."""
+    return poly.GetNumberOfCells() == 0 or mesh_is_closed(poly)
+
+
+def plane_tool(plane, liver_bounds, margin_mm=20.0) -> vtk.vtkPolyData:
+    """Closed removal region of a plane cut: box around the liver, removed side."""
+    b = np.asarray(liver_bounds, float) + np.array([-1, 1, -1, 1, -1, 1]) * margin_mm
+    return clip_closed_surface(box_surface(b), plane)
 
 
 # ------------------------------------------------------------------ voxel volumes
@@ -252,8 +255,7 @@ def resect(surface: vtk.vtkPolyData, plane: CutPlane,
     """Cut a closed liver surface into retained and removed closed pieces."""
     removed = clip_closed_surface(surface, plane)
     retained = clip_closed_surface(surface, plane.flipped())
-    retained_mesh_ml, retained_closed = _mesh_stats(retained)
-    removed_mesh_ml, removed_closed = _mesh_stats(removed)
+    retained_mesh_ml, removed_mesh_ml = abs(mesh_volume_ml(retained)), abs(mesh_volume_ml(removed))
 
     if voxels is not None:
         total = voxels.total_ml
@@ -265,7 +267,7 @@ def resect(surface: vtk.vtkPolyData, plane: CutPlane,
         tumor_excluded, tumor_ml = False, 0.0
 
     return ResectionResult(plane, retained, removed, retained_mesh_ml, removed_mesh_ml,
-                           retained_closed, removed_closed, total, kept, gone,
+                           closed_or_empty(retained), closed_or_empty(removed), total, kept, gone,
                            tumor_excluded, tumor_ml)
 
 
@@ -273,15 +275,14 @@ def result_from_split(plane, liver_surface, liver_mask, ct_volume, tool, removed
                       remnant_mesh=None, region_test=None, tumor_volume=None, extra=None,
                       region_mask=None):
     """Run split.split_and_validate and package everything as a ResectionResult."""
-    from src.resection_module.split import mesh_is_closed, split_and_validate
     removed, remnant, meshes, report, vol = split_and_validate(
         liver_surface, liver_mask, ct_volume, tool, removed_mesh, remnant_mesh,
         region_test, tumor_volume, region_mask=region_mask)
     return ResectionResult(
         plane=plane, retained=meshes["remnant"], removed=meshes["removed"],
         retained_mesh_ml=vol["remnant_mesh_ml"], removed_mesh_ml=vol["removed_mesh_ml"],
-        retained_closed=mesh_is_closed(meshes["remnant"]) if meshes["remnant"].GetNumberOfCells() else True,
-        removed_closed=mesh_is_closed(meshes["removed"]) if meshes["removed"].GetNumberOfCells() else True,
+        retained_closed=closed_or_empty(meshes["remnant"]),
+        removed_closed=closed_or_empty(meshes["removed"]),
         total_ml=vol["total_ml"], retained_ml=vol["retained_ml"], removed_ml=vol["removed_ml"],
         tumor_excluded=vol["tumor_excluded"], tumor_ml=vol["tumor_ml"], extra=dict(extra or {}),
         removed_mask=removed, remnant_mask=remnant, validation=report)
@@ -290,7 +291,6 @@ def result_from_split(plane, liver_surface, liver_mask, ct_volume, tool, removed
 def finalize_plane_cut(liver_surface, liver_mask, ct_volume, plane, preview=None,
                        tumor_volume=None):
     """Validated plane cut: clipped meshes + masks rasterised on the ORIGINAL liver mask."""
-    from src.resection_module.split import plane_tool
     if preview is None:
         preview = resect(liver_surface, plane)
     tool = plane_tool(plane, liver_surface.GetBounds())

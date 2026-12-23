@@ -6,10 +6,10 @@ import SimpleITK as sitk
 from src.core.medical_volume import MedicalVolume
 from src.io.nifti_io import load_nifti
 from src.mesh_module import SurfaceOptions, build_surface_from_volume, prepare_mask_volume
-from src.resection_module import (VoxelVolumeCalculator, finalize_plane_cut, plane_from_controls,
+from src.resection_module import (VoxelVolumeCalculator, plane_tool, finalize_plane_cut, plane_from_controls,
                                   rasterize_closed_surface, resect, save_mask_like_reference,
                                   split_and_validate, verify_saved_masks)
-from src.resection_module.split import box_surface, plane_tool
+from src.resection_module.split import box_surface
 from tests.test_mesh import GEOMETRIES, _liver_phantom, _volume
 
 
@@ -74,7 +74,7 @@ def test_rasterize_box_exact(geometry):
     _, ct, _ = _case(geometry)
     affine_pts = np.argwhere(np.ones((6, 6, 6), bool))
     # a box in world space; compare with direct centre-in-box test
-    from src.mesh_module.surface import index_to_world_matrix
+    from src.core.geometry import index_to_world_matrix
     m = index_to_world_matrix(ct.spacing, ct.origin, ct.direction)
     zyx = np.argwhere(np.ones(ct.voxel_data.shape, bool))[::7]
     world = zyx[:, ::-1] @ m[:3, :3].T + m[:3, 3]

@@ -16,7 +16,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.stuctures import GROUPS, STRUCTURES
+from src.core.structures import GROUPS, STRUCTURES
+
+
+def _text(structure) -> str:
+    """Label for a checkbox: Qt reads a single '&' as a keyboard shortcut."""
+    return structure.label.replace("&", "&&")
 
 
 class SegmentationTab(QWidget):
@@ -62,6 +67,14 @@ class SegmentationTab(QWidget):
         self.segment_button.setEnabled(False)
         run_layout.addWidget(self.segment_button)
 
+        self.load_saved_button = QPushButton("Load Saved Masks Only")
+        self.load_saved_button.setToolTip(
+            "Show every mask already saved for this case, including imported "
+            "expert masks. No model is run."
+        )
+        self.load_saved_button.setEnabled(False)
+        run_layout.addWidget(self.load_saved_button)
+
         self.saved_label = QLabel("")
         self.saved_label.setWordWrap(True)
         self.saved_label.setStyleSheet("color: #2e7d32; font-size: 11px;")
@@ -105,7 +118,7 @@ class SegmentationTab(QWidget):
             swatch.setStyleSheet(
                 f"background:{structure.color}; border:1px solid #555;"
             )
-            check = QCheckBox(structure.label)
+            check = QCheckBox(_text(structure))
             check.setEnabled(False)           # until a mask exists
             check.toggled.connect(
                 lambda checked, key=structure.key: self.visibility_changed.emit(key, checked)
@@ -149,7 +162,7 @@ class SegmentationTab(QWidget):
             check.blockSignals(True)
             check.setChecked(False)
             check.setEnabled(False)
-            check.setText(structure.label)
+            check.setText(_text(structure))
             check.blockSignals(False)
 
     def set_available(self, keys, empty_keys) -> None:
@@ -169,14 +182,14 @@ class SegmentationTab(QWidget):
             if structure.key in empty_keys:
                 check.setChecked(False)
                 check.setEnabled(False)
-                check.setText(f"{structure.label} (none found)")
+                check.setText(f"{_text(structure)} (none found)")
             else:
                 was_usable = (
                     structure.key in self._available
                     and structure.key not in self._empty
                 )
                 check.setEnabled(True)
-                check.setText(structure.label)
+                check.setText(_text(structure))
                 if not was_usable:
                     check.setChecked(structure.default_visible)
             check.blockSignals(False)
@@ -188,6 +201,8 @@ class SegmentationTab(QWidget):
             if group_key != "liver":
                 check.setEnabled(not processing)
         self.force_check.setEnabled(not processing)
+        if processing:
+            self.load_saved_button.setEnabled(False)
 
     def set_progress(self, step: int, total: int, message: str = "") -> None:
         self.progress_bar.setRange(0, max(total, 1))

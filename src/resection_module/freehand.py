@@ -26,14 +26,17 @@ the scene (vtkCamera.GetDirectionOfProjection()).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 import vtk
 from matplotlib.path import Path as MplPath
 from vtkmodules.util import numpy_support
 
+from src.core.geometry import index_to_world_matrix, mask_bbox
+from src.mesh_module.surface import transform_polydata
 from src.mesh_module.validation import _count_feature_edges, _n_components
+from src.resection_module.plane_cut import result_from_split
 from src.resection_module.split import Report
 
 METHOD_EXTRUDE = "extrude"
@@ -319,7 +322,6 @@ def clip_inside_mask(poly, mask_volume) -> vtk.vtkPolyData:
     Works in continuous voxel-index space, so the mask's direction matrix is
     honoured; points outside the image count as outside.
     """
-    from src.mesh_module.surface import index_to_world_matrix, mask_bbox
     binary = np.asarray(mask_volume.voxel_data) > 0
     z0, z1, y0, y1, x0, x1 = mask_bbox(binary)
     crop = np.pad(binary[z0:z1 + 1, y0:y1 + 1, x0:x1 + 1], 1).astype(np.float32)
@@ -332,7 +334,7 @@ def clip_inside_mask(poly, mask_volume) -> vtk.vtkPolyData:
     image.GetPointData().SetScalars(arr)
 
     to_world = index_to_world_matrix(mask_volume.spacing, mask_volume.origin, mask_volume.direction)
-    poly_idx = _apply_matrix(poly, np.linalg.inv(to_world))
+    poly_idx = transform_polydata(poly, np.linalg.inv(to_world))
     probe = vtk.vtkProbeFilter()
     probe.SetInputData(poly_idx)
     probe.SetSourceData(image)
@@ -344,23 +346,7 @@ def clip_inside_mask(poly, mask_volume) -> vtk.vtkPolyData:
     clip.SetValue(0.5)
     clip.InsideOutOff()                       # keep values > 0.5
     clip.Update()
-    return _apply_matrix(clip.GetOutput(), to_world)
-
-
-def _apply_matrix(poly, matrix4):
-    m = vtk.vtkMatrix4x4()
-    for r in range(4):
-        for c in range(4):
-            m.SetElement(r, c, float(matrix4[r, c]))
-    t = vtk.vtkTransform()
-    t.SetMatrix(m)
-    f = vtk.vtkTransformPolyDataFilter()
-    f.SetInputData(poly)
-    f.SetTransform(t)
-    f.Update()
-    out = vtk.vtkPolyData()
-    out.DeepCopy(f.GetOutput())
-    return out
+    return transform_polydata(clip.GetOutput(), to_world)
 
 
 def _signed_area(xy) -> float:
@@ -420,7 +406,6 @@ def freehand_resect(liver_surface, liver_mask_volume, cut: ExtrusionCut,
     the part meshes are made from those masks. The cutting surface itself is
     validated here. Returns (ResectionResult, cutting_surface PolyData, Report).
     """
-    from src.resection_module.plane_cut import result_from_split   # avoid import cycle
 
     tol = tol or FreehandTolerances()
     ct_volume = ct_volume if ct_volume is not None else liver_mask_volume
