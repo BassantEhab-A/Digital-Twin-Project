@@ -114,7 +114,6 @@ Digital-Twin-Project/
 │   │   ├── geometry.py                # Voxel grid <-> LPS mm, "same grid" check
 │   │   ├── medical_volume.py          # MedicalVolume: array + spacing / origin / direction
 │   │   ├── structures.py              # Registry of segmentable structures
-│   │   └── stuctures.py               # Old name, still imported by segmentation_module
 │   ├── io/                            # Medical image readers / writers
 │   │   ├── dicom_io.py                # DICOM series (+ metadata)
 │   │   ├── ircadb_masks.py            # 3D-IRCADb expert masks + geometry check
@@ -250,7 +249,6 @@ Digital-Twin-Project/
 - [x] Map the vessels to Couinaud segments.
 - [x] Flag cuts that cross critical inflow or outflow vessels, for all three methods.
 - [ ] Automatic portal and hepatic vein masks good enough for the graphs, so that expert masks are not needed.
-- [ ] Build the graphs from the app instead of the command line.
 
 
 -[ ]Functional liver remnant (FLR): Calculate FLR volume and percentage after each simulated resection, distinguish total FLR from tumor-free/healthy FLR, and make safety thresholds configurable by liver disease or treatment status.(Bassant)

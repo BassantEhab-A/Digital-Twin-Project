@@ -9,7 +9,7 @@ import cProfile
 import inspect ,json, logging, os, shutil
 import time
 import SimpleITK as sitk
-from src.core.stuctures import STRUCTURE_BY_KEY, mask_filename
+from src.core.structures import STRUCTURE_BY_KEY, mask_filename
 
 logger = logging.getLogger(__name__)
 
