@@ -249,7 +249,10 @@ Digital-Twin-Project/
 - [x] Map the vessels to Couinaud segments.
 - [x] Flag cuts that cross critical inflow or outflow vessels, for all three methods.
 - [ ] Automatic portal and hepatic vein masks good enough for the graphs, so that expert masks are not needed.
+<<<<<<< HEAD
 
+=======
+>>>>>>> d330616489d3cafd86d33b959174026ed4d26a40
 
 -[ ]Functional liver remnant (FLR): Calculate FLR volume and percentage after each simulated resection, distinguish total FLR from tumor-free/healthy FLR, and make safety thresholds configurable by liver disease or treatment status.(Bassant)
 
